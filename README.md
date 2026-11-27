@@ -4,6 +4,61 @@ CLI 默认把算法结果存放到 `results/algorithms/`，实验批次保存清
 更换 `--run-name` 不会重跑已经完成的同配置任务，汇总与绘图命令保持不变。
 复用条件和旧结果导入规则见第 10 节。
 
+## 导师流程版 IE-MOEO
+
+导师流程版使用独立的 `src/ie_moeo_experiment/` 和 `scripts/run_ie_moeo.py`，算法名为 `teacher_v1`。
+默认使用 6 个起源者。以总种群规模 120 为例，每轮每岛先从自己的起源者扰动出 20 个个体，
+在岛内通过非支配等级锦标赛选亲本，再做 SBX 和多项式变异产生 20 个后代。每岛从后代的第一非支配层
+等概率选出一个代表，作为该岛下一轮的起源者。变量内部映射到 `[-1,1]`，扰动幅度为 `1/6`。
+SBX 交叉概率为 1、分布指数为 30，逐变量变异概率为 `1/d`、分布指数为 20。
+
+第一阶段结束后，只取最后一轮的代表进行一次逐坐标组合。6 个代表、3 个变量时枚举 216 个坐标来源，
+超过上限时按种子采样不重复的来源索引，保留各原代表。候选按决策向量去重，复用原代表的目标值，
+评估其他候选并输出第一非支配层。这个输出定义使 CEC2020 中被全局支配的局部 PS 覆盖成为需要单独观察的现象。
+
+FE 统一计入起源者、每轮扰动个体、交叉变异后代和组合中新评价的候选。默认先预留组合可能需要的新评价次数，
+优先安排完整局部轮次。若余量足以让所有岛各评价至少两个扰动个体和两个后代，则运行最后一个缩小的轮次。
+指定 `--local-rounds` 时使用完整轮次。有限盒约束内支持连续变量，评价总数可能因去重和轮次分配略低于上限。
+
+在仓库根目录运行，Python 环境使用 `requirement.txt` 的依赖。下面的 toy 命令执行三轮局部搜索，便于逐条核对日志。
+
+```powershell
+python scripts/run_ie_moeo.py run --suite toy --local-rounds 3 --max-evaluations 936 --batch teacher_toy --debug
+python scripts/run_ie_moeo.py run --suite standard --preset pilot --batch teacher_standard_pilot --workers 4
+python scripts/run_ie_moeo.py report --batch teacher_standard_pilot
+python scripts/run_ie_moeo.py plot --batch teacher_standard_pilot
+```
+
+标准组的正式配置覆盖 DTLZ1–7 和 WFG1–9，目标数为 3、4、5，种群规模为 120，FE 上限为 48,000。
+每个场景使用 21 个种子 `1001–1021`，默认比较导师流程版、NSGA-II、NSGA-III 和 RVEA。
+CEC2020 使用 24 个原始实例及其原始目标数，默认比较导师流程版和 NSGA-II。将官方 ZIP 存到
+`data/cec2020/CEC2020 MMO test problems.zip`，或显式指定 `--cec-archive`。正式运行前可先检查任务清单。
+[CEC2020 官方测试集和参考数据](https://github.com/P-N-Suganthan/2020-Multimodal-Multi-Objective-Benchmark)
+
+```powershell
+python scripts/run_ie_moeo.py run --suite standard --preset formal --batch teacher_standard_formal --workers 4 --dry-run
+python scripts/run_ie_moeo.py run --suite cec2020 --preset formal --cec-protocol rhea --batch teacher_cec_formal --workers 4 --dry-run
+```
+
+CEC2020 的 `--cec-protocol rhea` 取 RHEA 论文的 `N=400×Nps` 和 `MaxFE=10000×Nps`，默认的 `official`
+取官方示例的 `N=200×Nps`，FE 上限相同。`Nps` 为该实例的全局与局部 PS 数量之和。正式配置用同一组 21 个种子。
+CEC 使用官方 PS/PF 和 HV 参考点。HV 由 pymoo 按实际目标数计算，支持三目标体积。
+标准组用固定种子生成参考点，并按参考 PF 在目标空间归一化。
+汇总提供 IGDX、IGDF、IGD+、1/PSP、1/HV。1/PSP 仅用于 CEC，倒数无定义时填 N/A，同时保留有效次数。
+正式 CEC 对照还需要专用多模态算法，当前命令只运行可用的 pymoo 基线。
+
+每张指标表按实例和算法给出均值、标准差和最优加粗，附秩和检验的胜负记号和 Holm 校正。绘图选取最接近
+中位数的一次运行（CEC 按 IGDX，标准组按 IGD+），同一种子的解绘制为 PS 和 PF 两行，同一实例中的算法共享坐标尺度。
+
+单次任务写入 `results/ie_moeo/runs/<算法>/<实例>/seed_<种子>/<配置指纹>/`。终端按 `[已处理/总数][完成]` 打印任务，
+批次目录保留冻结清单、批次日志和失败记录。单次 `run.log`、`history.csv` 和 `round_diagnostics.csv` 可核对
+阶段、实际 FE、组合来源数和去重后的候选数。重新运行同一批次会续跑失败或未完成的任务。
+跨批次同一配置复用已完成的结果，单独修改起源者数量、局部轮数、扰动范围或组合上限仍可复用同配置基线。
+pymoo 的 `Callback` 提供基线进度，文件日志使用 Python 标准库 `logging`。
+[pymoo 回调文档](https://pymoo.org/interface/callback.html)
+
+## IEMOEC 历史实验
+
 本项目基于 **Python 3.12+** 与 **pymoo 0.6.2**，用于研究和验证多目标极值组合算法
 IEMOEC（Independent Evolution and Multi-objective Extremum Combination）。代码库同时提供
 NSGA-II、NSGA-III、MOEA/D-TCH、MOEA/D-PBI、RVEA、C-TAEA 和 AGE-MOEA2-Stable 等公共基线，

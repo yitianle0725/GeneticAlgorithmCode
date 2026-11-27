@@ -1,0 +1,180 @@
+import argparse
+from dataclasses import asdict
+from importlib.metadata import version
+from pathlib import Path
+import re
+import sys
+
+from .cec2020 import CASES
+from .config import TeacherConfig
+from .problems import STANDARD_NAMES, standard_dimension
+from .result_store import file_sha256, identity
+from .runner import ALGORITHMS, run_batch
+
+
+def parse_seeds(value):
+    seeds = set()
+    for part in value.split(","):
+        first, separator, last = part.partition("-")
+        start, end = int(first), int(last if separator else first)
+        if not 0 <= start <= end < 2**32:
+            raise ValueError("种子必须是有效的非负32位整数或递增区间")
+        seeds.update(range(start, end + 1))
+    return sorted(seeds)
+
+
+def task_plan(args):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", args.batch):
+        raise ValueError("批次名只能使用字母、数字、下划线或短横线")
+    if args.workers < 1 or args.reference_points < 20:
+        raise ValueError("workers 必须至少为1，reference_points 必须至少为20")
+    archive = args.cec_archive.resolve()
+    archive_digest = None
+    if args.suite == "cec2020":
+        if not archive.is_file():
+            raise ValueError(f"缺少 CEC2020 官方 ZIP：{archive}")
+        archive_digest = file_sha256(archive)
+    elif args.cec_protocol != "official":
+        raise ValueError("--cec-protocol 仅用于 cec2020")
+    cec_population_per_ps = 400 if args.cec_protocol == "rhea" else 200
+    package = Path(__file__).parent
+    source_names = ("algorithm", "cec2020", "config", "metrics", "operators", "problems", "runner", "selection")
+    implementation = {
+        "source": {name: file_sha256(package / (name + ".py")) for name in source_names},
+        "dependencies": {name: version(name) for name in ("numpy", "scipy", "pymoo")},
+        "python": sys.version.split()[0],
+    }
+    baseline_implementation = {**implementation, "source": {
+        key: digest for key, digest in implementation["source"].items() if key != "algorithm"
+    }}
+    presets = {
+        "smoke": ("1", (3,), 20),
+        "pilot": ("1-5", (3, 4, 5), 200),
+        "formal": ("1001-1021", (3, 4, 5), 400),
+    }
+    seed_spec, default_objectives, evaluations_per_population = presets[args.preset]
+    seeds = parse_seeds(args.seeds or seed_spec)
+    objectives = args.objectives or default_objectives
+    if args.suite == "toy":
+        known, default = ("toy",), ("toy",)
+    elif args.suite == "standard":
+        known = STANDARD_NAMES
+        default = {"smoke": ("dtlz2", "wfg4"), "pilot": ("dtlz2", "dtlz7", "wfg4", "wfg9"),
+                   "formal": known}[args.preset]
+    else:
+        known = tuple(CASES)
+        default = known if args.preset == "formal" else ("mmf1", "mmf10_l", "mmf14", "mmf16_l1")
+    problems = list(dict.fromkeys(name.lower() for name in (args.problems or default)))
+    if any(name not in known for name in problems):
+        raise ValueError(f"--problems 必须属于 {args.suite} 问题集")
+    if args.objectives and args.suite != "standard":
+        raise ValueError("CEC2020 与 toy 使用定义中的目标数。--objectives 用于 standard")
+    algorithms = tuple(dict.fromkeys(args.algorithms or (
+        ("teacher_v1",) if args.suite == "toy" else ("teacher_v1", "nsga2") if args.suite == "cec2020" else ALGORITHMS
+    )))
+    tasks = []
+    for name in problems:
+        dimensions = objectives
+        if name in CASES:
+            dimensions = (len(CASES[name][2]),)
+        elif name == "toy":
+            dimensions = (2,)
+        for n_obj in sorted(set(dimensions)):
+            population = args.population_size if args.population_size is not None else (
+                cec_population_per_ps * CASES[name][3] if name in CASES else 120
+            )
+            budget = args.max_evaluations if args.max_evaluations is not None else (
+                10000 * CASES[name][3] if name in CASES else population * evaluations_per_population
+            )
+            if population < 2 or budget < population:
+                raise ValueError("种群至少两个个体，预算必须容纳基线初始化")
+            if set(algorithms) - {"teacher_v1"} and budget % population:
+                raise ValueError("包含基线时，预算必须是共同种群规模的整数倍")
+            decision_count = (len(CASES[name][0]) if name in CASES else 3 if name == "toy"
+                              else standard_dimension(name, n_obj))
+            settings = TeacherConfig(
+                population_size=population, founder_count=args.founder_count, max_evaluations=budget,
+                local_rounds=args.local_rounds, expansion_radius=args.expansion_radius,
+                crossover_probability=args.crossover_probability, crossover_eta=args.crossover_eta,
+                mutation_probability_per_variable=args.mutation_probability_per_variable,
+                mutation_eta=args.mutation_eta, max_combination_candidates=args.max_combination_candidates,
+            )
+            if "teacher_v1" in algorithms:
+                settings.validate(decision_count)
+            baseline_settings = asdict(settings)
+            for key in ("founder_count", "local_rounds", "expansion_radius", "max_combination_candidates"):
+                del baseline_settings[key]
+            for algorithm in algorithms:
+                for seed in seeds:
+                    task = {"suite": args.suite, "algorithm": algorithm, "problem": name,
+                            "instance": f"{name}_m{n_obj}_d{decision_count}", "n_obj": n_obj,
+                            "n_var": decision_count, "seed": seed,
+                            "settings": asdict(settings) if algorithm == "teacher_v1" else baseline_settings,
+                            "reference_points": args.reference_points, "cec_reference_sha256": archive_digest,
+                            "implementation": implementation if algorithm == "teacher_v1" else baseline_implementation}
+                    task["id"] = identity(task)
+                    tasks.append(task)
+    return tasks, archive if archive_digest else None
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="独立 IE-MOEO 两阶段实验")
+    parser.add_argument("--output-root", type=Path, default=Path("results/ie_moeo"))
+    actions = parser.add_subparsers(dest="action", required=True)
+    run = actions.add_parser("run", help="登记并运行实验，复用已完成任务")
+    run.add_argument("--suite", choices=("toy", "standard", "cec2020"), default="toy")
+    run.add_argument("--preset", choices=("smoke", "pilot", "formal"), default="smoke")
+    run.add_argument("--algorithms", nargs="+", choices=ALGORITHMS)
+    run.add_argument("--problems", nargs="+")
+    run.add_argument("--objectives", nargs="+", type=int, choices=(3, 4, 5, 8, 10))
+    run.add_argument("--seeds", help="例如 1001-1021 或 1,3,5")
+    run.add_argument("--batch", required=True)
+    run.add_argument("--workers", type=int, default=1)
+    run.add_argument("--population-size", type=int)
+    run.add_argument("--founder-count", type=int, default=6)
+    run.add_argument("--max-evaluations", type=int)
+    run.add_argument("--local-rounds", type=int, help="显式限制局部轮数，默认按 FE 自动安排")
+    run.add_argument("--expansion-radius", type=float, default=1 / 6)
+    run.add_argument("--crossover-probability", type=float, default=1.0)
+    run.add_argument("--crossover-eta", type=float, default=30.0)
+    run.add_argument("--mutation-probability-per-variable", type=float)
+    run.add_argument("--mutation-eta", type=float, default=20.0)
+    run.add_argument("--max-combination-candidates", type=int, default=216)
+    run.add_argument("--reference-points", type=int, default=1000)
+    run.add_argument("--cec-protocol", choices=("official", "rhea"), default="official",
+                     help="CEC 种群规模取 200×Nps 或 RHEA 的 400×Nps，FE 均为 10000×Nps")
+    run.add_argument("--cec-archive", type=Path, default=Path("data/cec2020/CEC2020 MMO test problems.zip"))
+    run.add_argument("--debug", action="store_true")
+    run.add_argument("--dry-run", action="store_true")
+    report = actions.add_parser("report", help="生成论文式结果表")
+    report.add_argument("--batch", required=True)
+    plot = actions.add_parser("plot", help="绘制代表运行的 PS/PF 分布")
+    plot.add_argument("--batch", required=True)
+    plot.add_argument("--instances", nargs="+")
+    plot.add_argument("--cec-archive", type=Path, default=Path("data/cec2020/CEC2020 MMO test problems.zip"))
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        if args.action == "report":
+            from .reporting import report_batch
+
+            report_batch(args.output_root.resolve(), args.batch)
+            return 0
+        if args.action == "plot":
+            from .plotting import plot_batch
+
+            plot_batch(args.output_root.resolve(), args.batch, args.instances, args.cec_archive.resolve())
+            return 0
+        tasks, archive = task_plan(args)
+        if args.dry_run:
+            print(f"批次 {args.batch} | {len(tasks)} 项 | {len({task['instance'] for task in tasks})} 个实例")
+            for task in tasks[:8]:
+                print(task["algorithm"], task["instance"], task["seed"], "FE", task["settings"]["max_evaluations"])
+            return 0
+        return run_batch(args.output_root.resolve(), args.batch, tasks, args.workers, archive, args.debug)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
