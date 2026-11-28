@@ -51,12 +51,13 @@ def metric_summary(grouped):
 def report_batch(root, batch):
     directory, grouped = load_batch(root, batch)
     summaries = metric_summary(grouped)
-    names = sorted({name for algorithms in grouped.values() for name in algorithms},
-                   key=lambda name: (name == "teacher_v1", name))
+    algorithm_names = {name for algorithms in grouped.values() for name in algorithms}
+    target_name = "teacher_v2" if "teacher_v2" in algorithm_names else "teacher_v1"
+    names = sorted(algorithm_names, key=lambda name: (name == target_name, name))
     tests = []
     for (instance, name, metric), (summary, values) in summaries.items():
-        target = summaries.get((instance, "teacher_v1", metric))
-        if name == "teacher_v1" or target is None:
+        target = summaries.get((instance, target_name, metric))
+        if name == target_name or target is None:
             continue
         target_summary, target_values = target
         if len(values) != summary["n_total"] or len(target_values) != target_summary["n_total"]:
@@ -81,7 +82,7 @@ def report_batch(root, batch):
     for metric in METRICS:
         title = {"inverse_hv": "1/HV", "inverse_psp": "1/PSP", "igd_plus": "IGD+"}.get(metric, metric.upper())
         lines = [f"# {title}", "", "均值（样本标准差）。粗体表示完整样本中的最低均值。",
-                 "符号从 teacher_v1 视角解读，+ 为显著胜，− 为显著负，~ 为未检出显著差异。",
+                 f"符号从 {target_name} 视角解读，+ 为显著胜，− 为显著负，~ 为未检出显著差异。",
                  "使用独立样本秩和检验，整个批次的可检验项统一 Holm 校正。",
                  "N/A 表示指标不可用。标注有效次数的单元格仅汇总已定义值。", "",
                  "| 实例 | " + " | ".join(names) + " |",

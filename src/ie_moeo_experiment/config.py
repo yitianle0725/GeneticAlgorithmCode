@@ -17,18 +17,19 @@ class TeacherConfig:
     def combination_count(self, decision_count: int) -> int:
         return min(self.founder_count ** decision_count, self.max_combination_candidates)
 
-    def validate(self, decision_count: int) -> None:
+    def validate(self, decision_count: int, *, keep_founder: bool = False) -> None:
         if self.founder_count < 2 or self.population_size < 2 * self.founder_count:
             raise ValueError("需要至少两个起源者，每岛至少两个个体")
         if self.max_combination_candidates < self.founder_count:
             raise ValueError("组合上限必须容纳所有原代表")
         reserve = self.combination_count(decision_count) - self.founder_count
-        if self.max_evaluations < self.founder_count + 2 * self.population_size + reserve:
+        round_cost = 2 * self.population_size - (self.founder_count if keep_founder else 0)
+        if self.max_evaluations < self.founder_count + round_cost + reserve:
             raise ValueError("评价预算必须容纳初始化、一轮完整局部搜索及预留组合")
         if self.local_rounds is not None and self.local_rounds < 1:
             raise ValueError("local_rounds 必须大于零")
         if self.local_rounds is not None and (
-            self.founder_count + 2 * self.population_size * self.local_rounds + reserve
+            self.founder_count + round_cost * self.local_rounds + reserve
             > self.max_evaluations
         ):
             raise ValueError("预算不足以执行指定的完整局部轮数和最终组合")

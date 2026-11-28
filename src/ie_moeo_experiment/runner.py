@@ -18,7 +18,9 @@ from .result_store import atomic_json, is_complete, run_directory, write_rows, w
 from .selection import first_front
 
 
-ALGORITHMS = ("teacher_v1", "nsga2", "nsga3", "rvea")
+TEACHER_ALGORITHMS = ("teacher_v1", "teacher_v2")
+BASELINE_ALGORITHMS = ("nsga2", "nsga3", "rvea")
+ALGORITHMS = (*TEACHER_ALGORITHMS, *BASELINE_ALGORITHMS)
 
 
 class RunRecorder:
@@ -109,8 +111,9 @@ def run_task(root, task, cec_archive, debug):
                 metrics = Metrics(benchmark)
                 recorder = RunRecorder(metrics, logger, config.max_evaluations)
                 started = perf_counter()
-                if task["algorithm"] == "teacher_v1":
-                    result = optimize_teacher(benchmark.problem, config, task["seed"], recorder)
+                if task["algorithm"] in TEACHER_ALGORITHMS:
+                    result = optimize_teacher(benchmark.problem, config, task["seed"], recorder,
+                                              keep_founder=task["algorithm"] == "teacher_v2")
                 else:
                     result = optimize_baseline(task["algorithm"], benchmark.problem, config, task["seed"], recorder)
                 runtime = perf_counter() - started

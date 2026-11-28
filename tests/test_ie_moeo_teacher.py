@@ -2,8 +2,10 @@ import sys
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
+from pymoo.core.problem import Problem
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -53,6 +55,57 @@ class TeacherAlgorithmTests(unittest.TestCase):
         for coordinate in range(problem.n_var):
             self.assertTrue(np.isin(final[:, coordinate], last_representatives[:, coordinate]).all())
         self.assertEqual(len(first_front(result.objectives)), len(final))
+
+    def test_v2_retains_founder_in_parent_and_replacement_pools(self):
+        class MonotonicProblem(Problem):
+            def _evaluate(self, decisions, out, *args, **kwargs):
+                out["F"] = np.repeat(decisions[:, :1], 2, axis=1)
+
+        problem = MonotonicProblem(n_var=3, n_obj=2, xl=-1., xu=1.)
+        settings = TeacherConfig(max_evaluations=450, local_rounds=1)
+        founders = np.random.default_rng(15).uniform(-1, 1, size=(6, 3))
+        observed = {}
+
+        def observe(stage, details, decisions, objectives):
+            if stage == "local_round":
+                observed.update(details=details, decisions=decisions)
+
+        def expand(founder, size, radius, rng):
+            self.assertEqual(size, 19)
+            return np.ones((size, 3))
+
+        def breed(problem, parents, objectives, size, crossover, mutation, rng):
+            self.assertEqual(len(parents), 20)
+            self.assertEqual(size, 20)
+            self.assertTrue(np.any(np.all(founders == parents[0], axis=1)))
+            np.testing.assert_array_equal(objectives[0], [parents[0, 0]] * 2)
+            return np.ones((size, 3))
+
+        with patch("ie_moeo_experiment.algorithm.expand_founder", side_effect=expand), patch(
+            "ie_moeo_experiment.algorithm.breed_island", side_effect=breed
+        ):
+            optimize_teacher(problem, settings, seed=15, observe=observe, keep_founder=True)
+
+        np.testing.assert_array_equal(observed["decisions"], founders)
+        self.assertEqual(observed["details"]["fe"], 240)
+        self.assertEqual(observed["details"]["selection_candidates"], 240)
+
+    def test_v2_partial_round_reuses_founder_evaluations(self):
+        problem = CountedToy()
+        settings = TeacherConfig(max_evaluations=469)
+        rounds = []
+
+        def observe(stage, details, decisions, objectives):
+            if stage == "local_round":
+                rounds.append(details)
+
+        result = optimize_teacher(problem, settings, seed=15, observe=observe, keep_founder=True)
+        self.assertEqual([row["fe"] for row in rounds], [240, 259])
+        self.assertEqual([row["expansion_evaluations"] for row in rounds], [114, 6])
+        self.assertEqual([row["offspring_evaluations"] for row in rounds], [120, 13])
+        self.assertEqual([row["partial"] for row in rounds], [False, True])
+        self.assertEqual(problem.evaluations, result.evaluations)
+        self.assertLessEqual(result.evaluations, settings.max_evaluations)
 
     def test_high_dimension_sampling_is_reproducible_and_keeps_original_sources(self):
         first = combination_sources(6, 24, 216, np.random.default_rng(3))

@@ -21,14 +21,14 @@ def island_sizes(total, count):
     return [size + (index < remainder) for index in range(count)]
 
 
-def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None):
+def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None, *, keep_founder=False):
     """Run isolated founder cycles, then recombine their final representatives once."""
     if problem.has_constraints() or problem.xl is None or problem.xu is None:
-        raise ValueError("teacher_v1 当前只支持有限盒约束的连续问题")
+        raise ValueError("导师流程版当前只支持有限盒约束的连续问题")
     lower, upper = np.asarray(problem.xl), np.asarray(problem.xu)
     if not np.isfinite([lower, upper]).all() or np.any(upper <= lower):
         raise ValueError("决策变量上下界必须有限且严格递增")
-    config.validate(problem.n_var)
+    config.validate(problem.n_var, keep_founder=keep_founder)
     rng = np.random.default_rng(seed)
     encoded_problem = Problem(n_var=problem.n_var, n_obj=problem.n_obj, xl=-1., xu=1.)
     crossover, mutation = variation_operators(config, problem.n_var)
@@ -48,6 +48,7 @@ def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None):
         return values
 
     founder_count = config.founder_count
+    reused_founders = founder_count if keep_founder else 0
     candidate_count = config.combination_count(problem.n_var)
     # P个原代表已评价，组合中最多只有其余来源需要新评价。
     combination_reserve = candidate_count - founder_count
@@ -62,31 +63,41 @@ def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None):
     round_number = 0
     while config.local_rounds is None or round_number < config.local_rounds:
         available = local_limit - evaluations
-        expansion_count = min(config.population_size, available // 2)
-        if expansion_count < 2 * founder_count:
+        parent_count = min(config.population_size, (available + reused_founders) // 2)
+        if parent_count < 2 * founder_count:
             break
+        expansion_count = parent_count - reused_founders
         offspring_count = min(config.population_size, available - expansion_count)
-        expansion_sizes = island_sizes(expansion_count, founder_count)
+        parent_sizes = island_sizes(parent_count, founder_count)
         offspring_sizes = island_sizes(offspring_count, founder_count)
         round_number += 1
-        for index, (parent_size, child_size) in enumerate(zip(expansion_sizes, offspring_sizes)):
+        for index, (parent_size, child_size) in enumerate(zip(parent_sizes, offspring_sizes)):
             if observe is not None:
                 observe("island_start", {"round": round_number, "island": index + 1,
                                          "fe": evaluations, "parents": parent_size,
                                          "offspring": child_size}, None, None)
-            parents = expand_founder(founders[index], parent_size, config.expansion_radius, rng)
-            children = breed_island(encoded_problem, parents, evaluate(parents), child_size,
+            new_parent_count = parent_size - int(keep_founder)
+            parents = expand_founder(founders[index], new_parent_count, config.expansion_radius, rng)
+            parent_values = evaluate(parents)
+            if keep_founder:
+                parents = np.vstack((founders[index], parents))
+                parent_values = np.vstack((founder_objectives[index], parent_values))
+            children = breed_island(encoded_problem, parents, parent_values, child_size,
                                     crossover, mutation, rng)
             values = evaluate(children)
+            candidates = children
+            if keep_founder:
+                candidates = np.vstack((parents, children))
+                values = np.vstack((parent_values, values))
             selected = rng.choice(first_front(values))
-            founders[index], founder_objectives[index] = children[selected], values[selected]
+            founders[index], founder_objectives[index] = candidates[selected], values[selected]
         if observe is not None:
-            observe("local_round", {"round": round_number, "fe": evaluations,
-                                    "expansion_evaluations": expansion_count,
-                                    "offspring_evaluations": offspring_count,
-                                    "founders": founder_count,
-                                    "partial": expansion_count < config.population_size},
-                    decode(founders), founder_objectives)
+            details = {"round": round_number, "fe": evaluations,
+                       "expansion_evaluations": expansion_count, "offspring_evaluations": offspring_count,
+                       "founders": founder_count, "partial": parent_count < config.population_size}
+            if keep_founder:
+                details.update(reused_founders=reused_founders, selection_candidates=parent_count + offspring_count)
+            observe("local_round", details, decode(founders), founder_objectives)
 
     if observe is not None:
         observe("combination_start", {"round": round_number, "fe": evaluations}, None, None)

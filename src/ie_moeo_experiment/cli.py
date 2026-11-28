@@ -11,13 +11,25 @@ from .cec2020 import CASES
 from .config import TeacherConfig
 from .problems import STANDARD_NAMES, standard_dimension
 from .result_store import file_sha256, identity
-from .runner import ALGORITHMS
+from .runner import ALGORITHMS, BASELINE_ALGORITHMS, TEACHER_ALGORITHMS
 
 
-# 这次拆分只移动批次调度并返回已记录的用时。保留该版本的历史缓存键。
-RUNNER_CACHE_ALIASES = {
-    "830e2e308629b46a53da7c6b5de2bcf3fc4440d8f8e5887d15da08e12dda4378":
-        "bbc22993e9c7a17ce9fb9dbc661ae6204c3ff14a92ba657f1c2e6aa9d946131f",
+# 仅在源码与已验证的版本完全匹配时复用 v1 和基线的历史缓存键。
+LEGACY_SOURCE_ALIASES = {
+    "algorithm": {
+        "272d1a6888491e392fad5431784ba41d78a06d60cddd40452db9325ebd4f2dbe":
+            "78b3e947d83326b9ff84b2e829464906d1ea51bb972b765ee41df2a04855697e",
+    },
+    "config": {
+        "26c33054ebf0879dd87531a3c2da07ac74f7d70be767c0555cc59671dd0185dc":
+            "3247be4ee286ea7b0cdd16498b4a6c5ddc19b7d3eee70963aea8522451963f57",
+    },
+    "runner": {
+        "830e2e308629b46a53da7c6b5de2bcf3fc4440d8f8e5887d15da08e12dda4378":
+            "bbc22993e9c7a17ce9fb9dbc661ae6204c3ff14a92ba657f1c2e6aa9d946131f",
+        "9ceffa01c6aac2a6b9e4df02f2c4501069b0c9a8a5783d543516a5481b905599":
+            "bbc22993e9c7a17ce9fb9dbc661ae6204c3ff14a92ba657f1c2e6aa9d946131f",
+    },
 }
 
 
@@ -47,19 +59,24 @@ def task_plan(args):
         raise ValueError("--cec-protocol 仅用于 cec2020")
     cec_population_per_ps = 400 if args.cec_protocol == "rhea" else 200
     package = Path(__file__).parent
-    source_names = ("algorithm", "cec2020", "config", "metrics", "operators", "problems", "selection")
+    source_names = ("algorithm", "cec2020", "config", "metrics", "operators", "problems", "selection", "runner")
     sources = {name: file_sha256(package / (name + ".py")) for name in source_names}
-    runner_source = (package / "runner.py").read_text(encoding="utf-8")
-    runner_hash = sha256(runner_source.encode("utf-8")).hexdigest()
-    sources["runner"] = RUNNER_CACHE_ALIASES.get(runner_hash, runner_hash)
+    legacy_sources = sources.copy()
+    for name, aliases in LEGACY_SOURCE_ALIASES.items():
+        normalized = (package / (name + ".py")).read_text(encoding="utf-8")
+        fingerprint = sha256(normalized.encode("utf-8")).hexdigest()
+        legacy_sources[name] = aliases.get(fingerprint, sources[name])
     implementation = {
         "source": sources,
         "dependencies": {name: version(name) for name in ("numpy", "scipy", "pymoo")},
         "python": sys.version.split()[0],
     }
+    legacy_implementation = {**implementation, "source": legacy_sources}
     baseline_implementation = {**implementation, "source": {
-        key: digest for key, digest in implementation["source"].items() if key != "algorithm"
+        key: digest for key, digest in legacy_sources.items() if key != "algorithm"
     }}
+    implementations = {name: baseline_implementation for name in BASELINE_ALGORITHMS}
+    implementations.update(teacher_v1=legacy_implementation, teacher_v2=implementation)
     presets = {
         "smoke": ("1", (3,), 20),
         "pilot": ("1-5", (3, 4, 5), 200),
@@ -82,9 +99,10 @@ def task_plan(args):
         raise ValueError(f"--problems 必须属于 {args.suite} 问题集")
     if args.objectives and args.suite != "standard":
         raise ValueError("CEC2020 与 toy 使用定义中的目标数。--objectives 用于 standard")
-    algorithms = tuple(dict.fromkeys(args.algorithms or (
-        ("teacher_v1",) if args.suite == "toy" else ("teacher_v1", "nsga2") if args.suite == "cec2020" else ALGORITHMS
-    )))
+    default_algorithms = {"toy": ("teacher_v1",), "cec2020": ("teacher_v1", "nsga2"),
+                          "standard": ("teacher_v1", *BASELINE_ALGORITHMS)}
+    algorithms = tuple(dict.fromkeys(args.algorithms or default_algorithms[args.suite]))
+    has_baseline = any(algorithm in BASELINE_ALGORITHMS for algorithm in algorithms)
     tasks = []
     for name in problems:
         dimensions = objectives
@@ -101,7 +119,7 @@ def task_plan(args):
             )
             if population < 2 or budget < population:
                 raise ValueError("种群至少两个个体，预算必须容纳基线初始化")
-            if set(algorithms) - {"teacher_v1"} and budget % population:
+            if has_baseline and budget % population:
                 raise ValueError("包含基线时，预算必须是共同种群规模的整数倍")
             decision_count = (len(CASES[name][0]) if name in CASES else 3 if name == "toy"
                               else standard_dimension(name, n_obj))
@@ -112,19 +130,21 @@ def task_plan(args):
                 mutation_probability_per_variable=args.mutation_probability_per_variable,
                 mutation_eta=args.mutation_eta, max_combination_candidates=args.max_combination_candidates,
             )
-            if "teacher_v1" in algorithms:
-                settings.validate(decision_count)
-            baseline_settings = asdict(settings)
+            teacher_settings = asdict(settings)
+            baseline_settings = teacher_settings.copy()
             for key in ("founder_count", "local_rounds", "expansion_radius", "max_combination_candidates"):
                 del baseline_settings[key]
             for algorithm in algorithms:
+                is_teacher = algorithm in TEACHER_ALGORITHMS
+                if is_teacher:
+                    settings.validate(decision_count, keep_founder=algorithm == "teacher_v2")
                 for seed in seeds:
                     task = {"suite": args.suite, "algorithm": algorithm, "problem": name,
                             "instance": f"{name}_m{n_obj}_d{decision_count}", "n_obj": n_obj,
                             "n_var": decision_count, "seed": seed,
-                            "settings": asdict(settings) if algorithm == "teacher_v1" else baseline_settings,
+                            "settings": teacher_settings if is_teacher else baseline_settings,
                             "reference_points": args.reference_points, "cec_reference_sha256": archive_digest,
-                            "implementation": implementation if algorithm == "teacher_v1" else baseline_implementation}
+                            "implementation": implementations[algorithm]}
                     task["id"] = identity(task)
                     tasks.append(task)
     return tasks, archive if archive_digest else None

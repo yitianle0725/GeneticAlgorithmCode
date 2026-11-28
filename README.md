@@ -6,10 +6,13 @@ CLI 默认把算法结果存放到 `results/algorithms/`，实验批次保存清
 
 ## 导师流程版 IE-MOEO
 
-导师流程版使用独立的 `src/ie_moeo_experiment/` 和 `scripts/run_ie_moeo.py`，算法名为 `teacher_v1`。
-默认使用 6 个起源者。以总种群规模 120 为例，每轮每岛先从自己的起源者扰动出 20 个个体，
-在岛内通过非支配等级锦标赛选亲本，再做 SBX 和多项式变异产生 20 个后代。每岛从后代的第一非支配层
-等概率选出一个代表，作为该岛下一轮的起源者。变量内部映射到 `[-1,1]`，扰动幅度为 `1/6`。
+导师流程版使用独立的 `src/ie_moeo_experiment/` 和 `scripts/run_ie_moeo.py`，默认使用 6 个起源者。
+以总种群规模 120 为例，`teacher_v2` 每轮每岛保留 1 个原起源者，再自变异生成 19 个个体。
+从这 20 个个体中通过岛内非支配等级锦标赛选亲本，做 SBX 和多项式变异产生 20 个后代。
+对合并后的 40 个候选做非支配排序，从第一层等概率选出 1 个代表作为本岛下一轮的起源者。
+每个完整轮次有 114 个新扩群个体和 120 个新后代，新增评价共 234 FE。
+历史对照 `teacher_v1` 每岛生成 20 个新的扩群个体，从 20 个后代的第一非支配层选代表。
+变量内部映射到 `[-1,1]`，扰动幅度为 `1/6`。
 SBX 交叉概率为 1、分布指数为 30，逐变量变异概率为 `1/d`、分布指数为 20。
 
 第一阶段结束后，只取最后一轮的代表进行一次逐坐标组合。6 个代表、3 个变量时枚举 216 个坐标来源，
@@ -17,13 +20,13 @@ SBX 交叉概率为 1、分布指数为 30，逐变量变异概率为 `1/d`、�
 评估其他候选并输出第一非支配层。这个输出定义使 CEC2020 中被全局支配的局部 PS 覆盖成为需要单独观察的现象。
 
 FE 统一计入起源者、每轮扰动个体、交叉变异后代和组合中新评价的候选。默认先预留组合可能需要的新评价次数，
-优先安排完整局部轮次。若余量足以让所有岛各评价至少两个扰动个体和两个后代，则运行最后一个缩小的轮次。
+优先安排完整局部轮次。若余量足以让各岛各组成至少两个亲本候选并评价两个后代，则运行最后一个缩小的轮次。
 指定 `--local-rounds` 时使用完整轮次。有限盒约束内支持连续变量，评价总数可能因去重和轮次分配略低于上限。
 
 在仓库根目录运行，Python 环境使用 `requirement.txt` 的依赖。下面的 toy 命令执行三轮局部搜索，便于逐条核对日志。
 
 ```powershell
-python scripts/run_ie_moeo.py run --suite toy --local-rounds 3 --max-evaluations 936 --batch teacher_toy --debug
+python scripts/run_ie_moeo.py run --suite toy --algorithms teacher_v2 --local-rounds 3 --max-evaluations 918 --batch teacher_v2_toy --debug
 python scripts/run_ie_moeo.py run --suite standard --preset pilot --batch teacher_standard_pilot --workers 4
 python scripts/run_ie_moeo.py report --batch teacher_standard_pilot
 python scripts/run_ie_moeo.py plot --batch teacher_standard_pilot
@@ -36,8 +39,8 @@ CEC2020 使用 24 个原始实例及其原始目标数，默认比较导师流�
 [CEC2020 官方测试集和参考数据](https://github.com/P-N-Suganthan/2020-Multimodal-Multi-Objective-Benchmark)
 
 ```powershell
-python scripts/run_ie_moeo.py run --suite standard --preset formal --batch teacher_standard_formal --workers 4 --dry-run
-python scripts/run_ie_moeo.py run --suite cec2020 --preset formal --cec-protocol rhea --batch teacher_cec_formal --workers 4 --dry-run
+python scripts/run_ie_moeo.py run --suite standard --preset formal --algorithms teacher_v2 teacher_v1 nsga2 nsga3 rvea --batch teacher_v2_standard_formal --workers 4 --dry-run
+python scripts/run_ie_moeo.py run --suite cec2020 --preset formal --cec-protocol rhea --algorithms teacher_v2 teacher_v1 nsga2 --batch teacher_v2_cec2020_formal --workers 4 --dry-run
 ```
 
 CEC2020 的 `--cec-protocol rhea` 取 RHEA 论文的 `N=400×Nps` 和 `MaxFE=10000×Nps`，默认的 `official`

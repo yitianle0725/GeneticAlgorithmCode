@@ -50,7 +50,7 @@ def plot_batch(root, batch, selected, cec_archive):
     for instance in instances:
         if instance not in grouped:
             raise ValueError(f"批次中没有实例 {instance}")
-        names = sorted(grouped[instance], key=lambda name: (name != "teacher_v1", name))
+        names = sorted(grouped[instance], key=lambda name: (name != "teacher_v2", name != "teacher_v1", name))
         task = grouped[instance][names[0]][0][0]
         expected = task["cec_reference_sha256"]
         if expected and file_sha256(cec_archive) != expected:
