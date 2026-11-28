@@ -1,5 +1,3 @@
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from pathlib import Path
 from time import perf_counter
 
 import numpy as np
@@ -98,7 +96,7 @@ def run_task(root, task, cec_archive, debug):
     directory.mkdir(parents=True, exist_ok=True)
     with writer_lock(directory / ".writer.lock"):
         if is_complete(directory, task["id"]):
-            return "reused", directory, ""
+            return "reused", directory, "", None
         with file_logger("run", directory / "run.log", debug) as logger:
             atomic_json(directory / "run_status.json", {"status": "running", "id": task["id"]})
             atomic_json(directory / "config.json", task)
@@ -132,7 +130,7 @@ def run_task(root, task, cec_archive, debug):
                 })
                 logger.info("completed fe=%d/%d solutions=%d seconds=%.3f", result.evaluations,
                             config.max_evaluations, len(result.decisions), runtime)
-                return "completed", directory, ""
+                return "completed", directory, "", runtime
             except Exception as exc:
                 stage = recorder.last_event if recorder else "setup"
                 details = recorder.last_details if recorder else {}
@@ -141,51 +139,4 @@ def run_task(root, task, cec_archive, debug):
                     write_rows(directory / "round_diagnostics.csv", recorder.diagnostics)
                 atomic_json(directory / "run_status.json", {"status": "failed", "id": task["id"],
                             "stage": stage, "details": details, "error": str(exc)})
-                return "failed", directory, str(exc)
-
-
-def run_batch(root: Path, batch, tasks, workers, cec_archive, debug):
-    batch_dir = root / "batches" / batch
-    batch_dir.mkdir(parents=True, exist_ok=True)
-    manifest = {"schema": 1, "tasks": tasks}
-    manifest_path = batch_dir / "manifest.json"
-    with writer_lock(batch_dir / ".writer.lock"):
-        if manifest_path.exists():
-            import json
-
-            if json.loads(manifest_path.read_text(encoding="utf-8")) != manifest:
-                raise ValueError("同名批次已登记不同任务，请使用新的 --batch")
-        else:
-            atomic_json(manifest_path, manifest)
-        with file_logger("batch", batch_dir / "batch.log", debug) as logger:
-            pending = [task for task in tasks if not is_complete(run_directory(root, task), task["id"])]
-            reused = len(tasks) - len(pending)
-            failures = []
-            logger.info("batch start tasks=%d reused=%d pending=%d workers=%d", len(tasks), reused, len(pending), workers)
-            print(f"任务 {len(tasks)} | 复用 {reused} | 待运行 {len(pending)}", flush=True)
-
-            def report(index, task, outcome):
-                status, directory, error = outcome
-                label = {"completed": "完成", "failed": "失败", "reused": "复用"}[status]
-                message = f"[{index}/{len(tasks)}][{label}] {task['algorithm']} {task['instance']} seed={task['seed']}"
-                if status == "failed":
-                    failures.append({"id": task["id"], "path": str(directory), "error": error})
-                    message += f" | {error} | {directory / 'run.log'}"
-                logger.log(40 if status == "failed" else 20, "%s", message)
-                print(message, flush=True)
-
-            with ProcessPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(run_task, root, task, cec_archive, debug): task for task in pending}
-                for index, future in enumerate(as_completed(futures), start=reused + 1):
-                    task = futures[future]
-                    try:
-                        outcome = future.result()
-                    except Exception as exc:
-                        logger.exception("worker failed id=%s", task["id"])
-                        outcome = "failed", run_directory(root, task), str(exc)
-                    report(index, task, outcome)
-            atomic_json(batch_dir / "failures.json", failures)
-            summary = f"完成={len(pending) - len(failures)} 复用={reused} 失败={len(failures)} | {batch_dir}"
-            logger.info("%s", summary)
-            print(summary, flush=True)
-    return 1 if failures else 0
+                return "failed", directory, str(exc), None

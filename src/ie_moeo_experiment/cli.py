@@ -1,15 +1,24 @@
 import argparse
 from dataclasses import asdict
+from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
 import re
 import sys
 
+from .batch import run_batch
 from .cec2020 import CASES
 from .config import TeacherConfig
 from .problems import STANDARD_NAMES, standard_dimension
 from .result_store import file_sha256, identity
-from .runner import ALGORITHMS, run_batch
+from .runner import ALGORITHMS
+
+
+# 这次拆分只移动批次调度并返回已记录的用时。保留该版本的历史缓存键。
+RUNNER_CACHE_ALIASES = {
+    "830e2e308629b46a53da7c6b5de2bcf3fc4440d8f8e5887d15da08e12dda4378":
+        "bbc22993e9c7a17ce9fb9dbc661ae6204c3ff14a92ba657f1c2e6aa9d946131f",
+}
 
 
 def parse_seeds(value):
@@ -38,9 +47,13 @@ def task_plan(args):
         raise ValueError("--cec-protocol 仅用于 cec2020")
     cec_population_per_ps = 400 if args.cec_protocol == "rhea" else 200
     package = Path(__file__).parent
-    source_names = ("algorithm", "cec2020", "config", "metrics", "operators", "problems", "runner", "selection")
+    source_names = ("algorithm", "cec2020", "config", "metrics", "operators", "problems", "selection")
+    sources = {name: file_sha256(package / (name + ".py")) for name in source_names}
+    runner_source = (package / "runner.py").read_text(encoding="utf-8")
+    runner_hash = sha256(runner_source.encode("utf-8")).hexdigest()
+    sources["runner"] = RUNNER_CACHE_ALIASES.get(runner_hash, runner_hash)
     implementation = {
-        "source": {name: file_sha256(package / (name + ".py")) for name in source_names},
+        "source": sources,
         "dependencies": {name: version(name) for name in ("numpy", "scipy", "pymoo")},
         "python": sys.version.split()[0],
     }
