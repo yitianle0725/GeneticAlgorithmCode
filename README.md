@@ -32,6 +32,23 @@ python scripts/run_ie_moeo.py report --batch teacher_standard_pilot
 python scripts/run_ie_moeo.py plot --batch teacher_standard_pilot
 ```
 
+### 阶段一的扰动半径对照
+
+`teacher_v2_late_radius` 沿用 `teacher_v2` 的岛内选拔和末轮组合。扣除起源者初始化和组合预留后，
+以阶段一实际可用的局部 FE 计算进度。每轮开始时统一设置各岛的扩群半径，前 70% 保持初始半径，
+随后线性递减，最后一轮达到初始半径的四分之一。正式配置即从 `1/6` 缩到 `1/24`。
+
+```powershell
+python scripts/run_ie_moeo.py run --suite standard --preset formal --problems dtlz1 dtlz3 dtlz7 --objectives 3 4 5 --algorithms teacher_v2 teacher_v2_late_radius --phase-one-trace --batch teacher_v2_radius_ablation --workers 4
+python scripts/run_ie_moeo.py stage-one --batch teacher_v2_radius_ablation
+```
+
+阶段一对照使用相同的 21 个种子和 FE。`--phase-one-trace` 为两组新增相同的诊断，记录当前代表和阶段一累计评价解的 IGD+，
+并在末轮组合开始前强制记录一个检查点。`stage-one` 在批次的 `stage_one/` 下输出中位数收敛曲线及配对统计。
+旧版固定半径结果不含累计评价解和组合前的检查点，因此这个对照单独运行固定半径组。
+
+### 正式测试集配置
+
 标准组的正式配置覆盖 DTLZ1–7 和 WFG1–9，目标数为 3、4、5，种群规模为 120，FE 上限为 48,000。
 每个场景使用 21 个种子 `1001–1021`，默认比较导师流程版、NSGA-II、NSGA-III 和 RVEA。
 CEC2020 使用 24 个原始实例及其原始目标数，默认比较导师流程版和 NSGA-II。将官方 ZIP 存到
@@ -48,7 +65,49 @@ CEC2020 的 `--cec-protocol rhea` 取 RHEA 论文的 `N=400×Nps` 和 `MaxFE=100
 CEC 使用官方 PS/PF 和 HV 参考点。HV 由 pymoo 按实际目标数计算，支持三目标体积。
 标准组用固定种子生成参考点，并按参考 PF 在目标空间归一化。
 汇总提供 IGDX、IGDF、IGD+、1/PSP、1/HV。1/PSP 仅用于 CEC，倒数无定义时填 N/A，同时保留有效次数。
-正式 CEC 对照还需要专用多模态算法，当前命令只运行可用的 pymoo 基线。
+
+### CEC2020 专用对照
+
+以下命令在同一批次比较递减半径版、固定半径版、原版、NSGA-II 与六种专用对照。正式设置沿用
+RHEA 论文的种群和 FE 口径，既有同配置结果会自动复用。NSGA-II 用于提供常规多目标参照。
+
+| 命令名称 | 源码与运行环境 |
+| --- | --- |
+| `mo_ring_pso_scd` | 官方 CEC ZIP 自带原作者实现，可用 GNU Octave 或 MATLAB |
+| `trimoeatar`, `hrea` | PlatEMO，需 MATLAB 和 Statistics and Machine Learning Toolbox |
+| `cpdea`, `dneal`, `mmoea_dc` | 作者源码，需 MATLAB 和 Statistics and Machine Learning Toolbox |
+| `cea_les`, `rhea` | 需取得可执行的原作者源码，分别放入 `data/cec2020/cea_les/CEA_LES.m` 与 `data/cec2020/rhea/RHEA.m`，入口须为 PlatEMO 的 `ALGORITHM` 子类 |
+
+首次准备源码时运行以下命令。已有源码目录可直接使用。
+
+```powershell
+git clone https://github.com/BIMK/PlatEMO.git data/cec2020/platemo
+git -C data/cec2020/platemo checkout e2d58cb4850acf1af5c48dffb669e86e9a89da9e
+git clone https://github.com/yiping0liu/CPDEA.git data/cec2020/cpdea
+git -C data/cec2020/cpdea checkout 24d0f77ab70e661aaeb505142b6db073387eaf29
+git clone https://github.com/yiping0liu/DNEA.git data/cec2020/dneal
+git -C data/cec2020/dneal checkout c02480d26a210a385e48cb9bf60918a9e39d5b3e
+git clone https://github.com/wulinszu/MMOEA-DC.git data/cec2020/mmoea_dc
+git -C data/cec2020/mmoea_dc checkout ff2e2d70722c87362521aca5c0e2d64c39e73e15
+```
+
+```powershell
+$algorithms = @('teacher_v2_late_radius','teacher_v2','teacher_v1','nsga2','mo_ring_pso_scd','trimoeatar','cpdea','dneal','mmoea_dc','hrea')
+python scripts/run_ie_moeo.py run --suite cec2020 --preset smoke --cec-protocol rhea --problems mmf1 mmf14 --algorithms $algorithms --batch cec2020_mmop_smoke --workers 2 --max-evaluations 4000
+python scripts/run_ie_moeo.py run --suite cec2020 --preset formal --cec-protocol rhea --algorithms $algorithms --batch cec2020_mmop_formal --workers 2
+python scripts/run_ie_moeo.py report --batch cec2020_mmop_formal
+```
+
+MATLAB 可通过 `PATH` 或 `--cec-matlab "C:\Program Files\MATLAB\R2025b\bin\matlab.exe"` 指定。Ring PSO 默认优先使用
+MATLAB，显式设置 `--cec-octave` 可单独为 Ring PSO 选择 GNU Octave。`--dry-run` 显示各专用对照的执行引擎和路径。
+运行中可从 Ring PSO 的 `native.log` 查看实际 FE。更换引擎时使用新批次名，已完成且指纹一致的结果会跨批次复用。
+取得 CEA-LES 和 RHEA 的兼容源码后，将 `cea_les` 和 `rhea` 加入 `$algorithms`，并用新批次名。
+`--cec-protocol rhea` 控制共享预算，`--algorithms rhea` 调用 RHEA 算法入口。
+
+专用对照直接用原生输出计算指标，保留算法有意返回的局部帕累托解。`native.log` 保留运行日志，
+`report/evaluation_budget.csv` 列出实际 FE 和少用预算的次数。CPDEA 和 DNEA-L 适配了 PlatEMO 的遗传算子签名。
+MMOEA/DC 将作者仓库中未解析的四参数环境选择调用接到同仓库提供的三参数函数。
+TriMOEA-TA&R 将变量分析实际使用的 FE 计入预算，为末轮重组保留评估空间，候选超额时按种子抽样。
 
 每张指标表按实例和算法给出均值、标准差和最优加粗，附秩和检验的胜负记号和 Holm 校正。绘图选取最接近
 中位数的一次运行（CEC 按 IGDX，标准组按 IGD+），同一种子的解绘制为 PS 和 PF 两行，同一实例中的算法共享坐标尺度。
@@ -59,6 +118,37 @@ CEC 使用官方 PS/PF 和 HV 参考点。HV 由 pymoo 按实际目标数计算�
 跨批次同一配置复用已完成的结果，单独修改起源者数量、局部轮数、扰动范围或组合上限仍可复用同配置基线。
 pymoo 的 `Callback` 提供基线进度，文件日志使用 Python 标准库 `logging`。
 [pymoo 回调文档](https://pymoo.org/interface/callback.html)
+
+## MATLAB / PlatEMO 原生实验
+
+新实验可从 PowerShell 调用 MATLAB，直接运行 PlatEMO 中的 `IEMOEO < ALGORITHM`。同一个 MATLAB 进程
+负责求解、评价计数和汇总。`data/cec2020/platemo/PlatEMO` 使用上文的 PlatEMO 检出目录，IE-MOEO 自有代码
+位于 `src/ie_moeo_platemo`。已有 Python 批次可按原命令读取和继续。
+
+```powershell
+$matlabExe = 'E:\Matlab\R2025b\bin\matlab.exe'
+& $matlabExe -wait -batch "addpath('scripts'); run_ie_moeo_platemo(suite='standard',batch='platemo_standard_smoke',population=60,budget=1200);"
+& $matlabExe -wait -batch "addpath('scripts'); run_ie_moeo_platemo(suite='cec2020',batch='platemo_cec_smoke',population=60,budget=1200);"
+```
+
+标准组冒烟覆盖 DTLZ2、WFG4 和五种算法，包括 AGE-MOEA-II。CEC2020 冒烟覆盖 MMF1、MMF14，使用官方
+目标函数、参考 PS/PF 和 HV 参考点。`preset='pilot'` 默认使用种子 `1:5`，`preset='formal'` 覆盖选定套件的全部
+问题并使用种子 `1001:1021`。标准组的 pilot 和 formal 默认取 3、4、5 个目标。`dryRun=true` 预览任务清单。
+
+可以通过 `algorithms=["teacher_v1","teacher_v2","IEMOEO_v2.1"]` 比较三个 IE-MOEO 变体。`IEMOEO_v2.1`
+是后期递减半径版的正式名称，旧参数 `teacher_v2_late_radius` 对应同一算法和缓存，终端与新汇总表使用正式名称。
+还可以指定 `problems`、`seeds`、`population`、`budget`。IE-MOEO 另支持 `founderCount`、`expansionRadius`、
+`maxCombinationCandidates`、`localRounds`、`crossoverProbability`、`crossoverEta`、
+`mutationProbabilityPerVariable` 和 `mutationEta`。
+
+每次运行在 `results/ie_moeo_platemo/runs/` 保存决策、目标、实际 FE、指标和 IE-MOEO 的局部轮次与末轮组合统计。
+批次目录保存 `runs.csv` 和按算法、问题和目标数分组的 `summary.csv`。同配置可跨批次复用，修改配置后使用新批次名。
+入口当前在单个 MATLAB 进程内顺序执行。指定的预算是 FE 上限，NSGA-III、RVEA 等方法可能根据参考方向调整实际种群，
+下一个完整操作超出预算时保留最后完整种群。`actual_population`、`actual_fe` 和 `termination` 用于核对这些差异。
+
+PlatEMO 原生实现沿用独立孤岛进化、代表选择、半径递减和一次末轮组合。随机数流与 SBX、PM 的实现细节随平台变化，
+正式对比应使用同一原生批次的结果。标准组采用 PlatEMO 的 PF 参考采样，IGDX 和 1/PSP 在没有相应 PS 指标定义的
+实例上留空。HV 使用共享参考点，四个及以上目标采用 PlatEMO 的 Monte Carlo 估计。
 
 ## IEMOEC 历史实验
 

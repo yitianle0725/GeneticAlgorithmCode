@@ -52,7 +52,8 @@ def report_batch(root, batch):
     directory, grouped = load_batch(root, batch)
     summaries = metric_summary(grouped)
     algorithm_names = {name for algorithms in grouped.values() for name in algorithms}
-    target_name = "teacher_v2" if "teacher_v2" in algorithm_names else "teacher_v1"
+    target_name = next((name for name in ("teacher_v2_late_radius", "teacher_v2") if name in algorithm_names),
+                       "teacher_v1")
     names = sorted(algorithm_names, key=lambda name: (name == target_name, name))
     tests = []
     for (instance, name, metric), (summary, values) in summaries.items():
@@ -78,6 +79,17 @@ def report_batch(root, batch):
     output.mkdir(exist_ok=True)
     write_rows(output / "summary.csv", [row for row, _ in summaries.values()])
     write_rows(output / "wilcoxon_holm.csv", tests)
+    if any("cec_native" in task for group in grouped.values() for runs in group.values() for task, _, _ in runs):
+        budget_rows = []
+        for instance, algorithms in sorted(grouped.items()):
+            for name, runs in sorted(algorithms.items()):
+                actual = [row["n_eval"] for _, row, _ in runs]
+                budget_rows.append({"instance": instance, "algorithm": name,
+                                    "fe_min": min(actual), "fe_mean": float(np.mean(actual)), "fe_max": max(actual),
+                                    "fe_cap": runs[0][1]["max_evaluations"],
+                                    "runs_below_cap": sum(row["n_eval"] < row["max_evaluations"] for _, row, _ in runs),
+                                    "runs": len(runs)})
+        write_rows(output / "evaluation_budget.csv", budget_rows)
     rankings = []
     for metric in METRICS:
         title = {"inverse_hv": "1/HV", "inverse_psp": "1/PSP", "igd_plus": "IGD+"}.get(metric, metric.upper())

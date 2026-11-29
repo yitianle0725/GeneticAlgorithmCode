@@ -10,7 +10,7 @@ from pymoo.core.problem import Problem
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from ie_moeo_experiment.algorithm import optimize_teacher
+from ie_moeo_experiment.algorithm import late_expansion_radius, optimize_teacher
 from ie_moeo_experiment.cli import build_parser, task_plan
 from ie_moeo_experiment.config import TeacherConfig
 from ie_moeo_experiment.operators import combination_sources
@@ -106,6 +106,39 @@ class TeacherAlgorithmTests(unittest.TestCase):
         self.assertEqual([row["partial"] for row in rounds], [False, True])
         self.assertEqual(problem.evaluations, result.evaluations)
         self.assertLessEqual(result.evaluations, settings.max_evaluations)
+
+    def test_late_radius_uses_round_start_and_reaches_one_quarter(self):
+        initial = 1 / 6
+        self.assertEqual(late_expansion_radius(initial, 700, 1000, 900), initial)
+        self.assertAlmostEqual(late_expansion_radius(initial, 800, 1000, 900), 5 / 48)
+        self.assertAlmostEqual(late_expansion_radius(initial, 900, 1000, 900), 1 / 24)
+
+    def test_late_radius_matches_fixed_trajectory_before_taper(self):
+        settings = TeacherConfig(max_evaluations=2556, local_rounds=10)
+
+        def collect(shrink_radius):
+            rounds, evaluated, endpoints = [], [], []
+
+            def observe(stage, details, decisions, objectives):
+                if stage == "local_round":
+                    rounds.append((details, decisions.copy()))
+                elif stage == "stage_one_evaluations":
+                    evaluated.append(len(objectives))
+                elif stage == "combination_start":
+                    endpoints.append((details["fe"], objectives.shape))
+
+            optimize_teacher(ToyProblem(), settings, seed=15, observe=observe, keep_founder=True,
+                             shrink_radius=shrink_radius, trace_stage_one=True)
+            self.assertEqual(sum(evaluated), 2346)
+            self.assertEqual(endpoints, [(2346, (6, 2))])
+            return rounds
+
+        fixed, tapered = collect(False), collect(True)
+        for (fixed_details, fixed_x), (tapered_details, tapered_x) in zip(fixed[:8], tapered[:8]):
+            self.assertEqual(fixed_details, tapered_details)
+            np.testing.assert_array_equal(fixed_x, tapered_x)
+        self.assertAlmostEqual(tapered[-1][0]["expansion_radius"], 1 / 24)
+        self.assertEqual(fixed[-1][0]["fe"], tapered[-1][0]["fe"])
 
     def test_high_dimension_sampling_is_reproducible_and_keeps_original_sources(self):
         first = combination_sources(6, 24, 216, np.random.default_rng(3))

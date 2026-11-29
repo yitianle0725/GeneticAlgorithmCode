@@ -21,7 +21,16 @@ def island_sizes(total, count):
     return [size + (index < remainder) for index in range(count)]
 
 
-def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None, *, keep_founder=False):
+def late_expansion_radius(initial_radius, used_fe, local_fe, last_round_start):
+    taper_start = .70 * local_fe
+    if used_fe <= taper_start:
+        return initial_radius
+    progress = min(1., (used_fe - taper_start) / (last_round_start - taper_start))
+    return initial_radius * (1 - .75 * progress)
+
+
+def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None, *, keep_founder=False,
+                     shrink_radius=False, trace_stage_one=False):
     """Run isolated founder cycles, then recombine their final representatives once."""
     if problem.has_constraints() or problem.xl is None or problem.xu is None:
         raise ValueError("导师流程版当前只支持有限盒约束的连续问题")
@@ -33,6 +42,7 @@ def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None, *,
     encoded_problem = Problem(n_var=problem.n_var, n_obj=problem.n_obj, xl=-1., xu=1.)
     crossover, mutation = variation_operators(config, problem.n_var)
     evaluations = 0
+    in_local_search = True
 
     def decode(encoded):
         return lower + (encoded + 1) * (upper - lower) / 2
@@ -45,6 +55,8 @@ def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None, *,
         evaluations += len(encoded)
         if not np.isfinite(values).all():
             raise RuntimeError("目标评价出现非有限值")
+        if trace_stage_one and in_local_search and observe is not None:
+            observe("stage_one_evaluations", {"fe": evaluations}, None, values)
         return values
 
     founder_count = config.founder_count
@@ -53,6 +65,15 @@ def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None, *,
     # P个原代表已评价，组合中最多只有其余来源需要新评价。
     combination_reserve = candidate_count - founder_count
     local_limit = config.max_evaluations - combination_reserve
+    if shrink_radius:
+        full_round_fe = 2 * config.population_size - reused_founders
+        full_rounds, spare_fe = divmod(local_limit - founder_count, full_round_fe)
+        if config.local_rounds is not None:
+            full_rounds, spare_fe = config.local_rounds, 0
+        if spare_fe < 4 * founder_count - reused_founders:
+            spare_fe = 0
+        local_fe = full_rounds * full_round_fe + spare_fe
+        last_round_start = local_fe - (spare_fe or full_round_fe)
     founders = rng.uniform(-1., 1., size=(founder_count, problem.n_var))
     founder_objectives = evaluate(founders)
     if observe is not None:
@@ -71,13 +92,16 @@ def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None, *,
         parent_sizes = island_sizes(parent_count, founder_count)
         offspring_sizes = island_sizes(offspring_count, founder_count)
         round_number += 1
+        radius = config.expansion_radius
+        if shrink_radius:
+            radius = late_expansion_radius(radius, evaluations - founder_count, local_fe, last_round_start)
         for index, (parent_size, child_size) in enumerate(zip(parent_sizes, offspring_sizes)):
             if observe is not None:
                 observe("island_start", {"round": round_number, "island": index + 1,
                                          "fe": evaluations, "parents": parent_size,
                                          "offspring": child_size}, None, None)
             new_parent_count = parent_size - int(keep_founder)
-            parents = expand_founder(founders[index], new_parent_count, config.expansion_radius, rng)
+            parents = expand_founder(founders[index], new_parent_count, radius, rng)
             parent_values = evaluate(parents)
             if keep_founder:
                 parents = np.vstack((founders[index], parents))
@@ -97,10 +121,18 @@ def optimize_teacher(problem, config: TeacherConfig, seed: int, observe=None, *,
                        "founders": founder_count, "partial": parent_count < config.population_size}
             if keep_founder:
                 details.update(reused_founders=reused_founders, selection_candidates=parent_count + offspring_count)
+            if trace_stage_one or shrink_radius:
+                details["expansion_radius"] = radius
             observe("local_round", details, decode(founders), founder_objectives)
 
+    in_local_search = False
     if observe is not None:
-        observe("combination_start", {"round": round_number, "fe": evaluations}, None, None)
+        details = {"round": round_number, "fe": evaluations}
+        if trace_stage_one:
+            details["expansion_radius"] = radius
+            observe("combination_start", details, decode(founders), founder_objectives)
+        else:
+            observe("combination_start", details, None, None)
     sources = combination_sources(founder_count, problem.n_var, candidate_count, rng)
     combined = founders[sources, np.arange(problem.n_var)]
     unique_indices = np.unique(combined, axis=0, return_index=True)[1]
