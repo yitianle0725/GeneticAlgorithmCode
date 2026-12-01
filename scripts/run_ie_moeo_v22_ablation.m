@@ -1,8 +1,10 @@
-function summary = run_ie_moeo_v22_ablation(batch, referenceBatch)
+function summary = run_ie_moeo_v22_ablation(batch, referenceBatch, scope, workers)
 % Test one mechanism at a time on the same v2.2 search trajectories.
     arguments
         batch (1,1) string = "platemo_cec_v22_formal"
         referenceBatch (1,1) string = "platemo_cec_9alg_formal"
+        scope (1,1) string {mustBeMember(scope,["focus","all"])} = "focus"
+        workers (1,1) double {mustBeInteger,mustBePositive} = 1
     end
     repo = fileparts(fileparts(mfilename('fullpath')));
     root = fullfile(repo,'results','ie_moeo_platemo');
@@ -10,17 +12,27 @@ function summary = run_ie_moeo_v22_ablation(batch, referenceBatch)
         'Invalid batch name');
     plan = load(fullfile(root,'batches',batch,'manifest.mat'),'tasks');
     historical = load(fullfile(root,'batches',referenceBatch,'manifest.mat'),'tasks');
-    problems = ["mmf14_a","mmf13_l"];
-    tasks = plan.tasks(strcmp({plan.tasks.algorithm},'teacher_v22_archive') & ismember({plan.tasks.problem},problems));
-    assert(numel(tasks)==42, 'Expected 42 formal v2.2 runs for MMF14_a and MMF13_l');
-
     cec = fullfile(repo,'data','cec2020');
     platemo = fullfile(cec,'platemo','PlatEMO');
     previousPath = path;
     restorePath = onCleanup(@() path(previousPath)); %#ok<NASGU>
-    addpath(fullfile(repo,'src','ie_moeo_platemo'),fullfile(repo,'src','ie_moeo_experiment','matlab'), ...
+    paths = {fullfile(repo,'src','ie_moeo_platemo'),fullfile(repo,'src','ie_moeo_experiment','matlab'), ...
         fullfile(platemo,'Problems'),fullfile(platemo,'Algorithms'), ...
-        fullfile(platemo,'Algorithms','Utility functions'),fullfile(platemo,'Metrics'));
+        fullfile(platemo,'Algorithms','Utility functions'),fullfile(platemo,'Metrics')};
+    addpath(paths{:});
+    problems = ["mmf14_a","mmf13_l"];
+    report = 'stage2_mechanism_ablation';
+    if scope=="all"
+        cases = ieCecCases;
+        problems = unique([problems,string(cases(:,1))'],'stable');
+        report = 'stage2_mechanism_ablation_all';
+    end
+    tasks = plan.tasks(strcmp({plan.tasks.algorithm},'teacher_v22_archive') & ismember({plan.tasks.problem},problems));
+    assert(numel(tasks)==21*numel(problems),'Expected 21 formal v2.2 runs per problem');
+    for name = problems
+        group = tasks(strcmp({tasks.problem},name));
+        assert(isequal(sort([group.seed]),1001:1021),'Unexpected formal seeds for %s',name);
+    end
     archive = fullfile(cec,'CEC2020 MMO test problems.zip');
     bytes = java.nio.file.Files.readAllBytes(java.io.File(archive).toPath());
     hash = java.security.MessageDigest.getInstance('SHA-256').digest(bytes);
@@ -29,93 +41,130 @@ function summary = run_ie_moeo_v22_ablation(batch, referenceBatch)
 
     mechanisms = ["v22","multi_representatives","block_inheritance","local_quota","coordinates_matched"];
     baselines = ["rvea","hrea","trimoeatar"];
-    labels = [mechanisms,baselines];
-    rows = cell(numel(tasks)*numel(labels),19);
-    row = 0;
+    rows = cell(1,numel(tasks));
     completed = 0;
-    for name = problems
-        group = tasks(strcmp({tasks.problem},name));
-        assert(isequal(sort([group.seed]),1001:1021),'Unexpected formal seeds for %s',name);
-        for task = group
-            started = tic;
-            saved = loadResult(root,task);
-            [problem,reference] = iePlatEMOProblem(task,cecRoot,platemo);
-            branches = referenceBranches(name,reference.ps);
-            trace = traceOriginal(problem,task,saved);
-            phase1FE = saved.round_history.fe(end);
-            stage2Limit = saved.combination.combination_evaluations;
-            boundWidth = problem.upper - problem.lower;
-            stream = RandStream('mt19937ar','Seed',task.seed);
-
-            founderX = trace.founder_decisions;
-            founderF = trace.founder_objectives;
-            [donorX,donorF] = islandRepresentatives(trace,boundWidth);
-            [multiX,multiF,multiFE] = evaluateCombinations(problem, ...
-                combinations(donorX,[1,2,3]),donorX,donorF,stage2Limit,stream);
-            [blockX,blockF,blockFE] = evaluateCombinations(problem, ...
-                combinations(founderX,[1,2,2]),founderX,founderF,stage2Limit,stream);
-            [matchedX,matchedF,matchedFE] = evaluateCombinations(problem, ...
-                trace.candidate_decisions,founderX,founderF,blockFE,stream);
-            assert(multiFE == stage2Limit && matchedFE == blockFE,'Comparison evaluation counts differ');
-            local = localQuota((trace.candidate_decisions-problem.lower)./boundWidth,trace.candidate_objectives);
-            candidateX = {trace.candidate_decisions,multiX,blockX,trace.candidate_decisions,matchedX};
-            candidateF = {trace.candidate_objectives,multiF,blockF,trace.candidate_objectives,matchedF};
-            donorCounts = [size(founderX,1),size(donorX,1),repmat(size(founderX,1),1,3)];
-            evaluations = [stage2Limit,multiFE,blockFE,stage2Limit,matchedFE];
-            for method = 1:numel(mechanisms)
-                X = candidateX{method};
-                F = candidateF{method};
-                selected = NDSort(F,1)==1;
-                if mechanisms(method)=="local_quota"
-                    assert(numel(local)==nnz(selected),'Local quota changed the output size');
-                    selected = local;
-                end
-                assert(phase1FE + evaluations(method) <= task.budget,'Outcome exceeds the evaluation budget');
-                pre = scoreSet(X,F,branches,reference.pf);
-                post = scoreSet(X(selected,:),F(selected,:),branches,reference.pf);
-                row = row+1;
-                rows(row,:) = {name,task.seed,mechanisms(method),task.budget,phase1FE,evaluations(method), ...
-                    phase1FE+evaluations(method),donorCounts(method),size(X,1),size(X(selected,:),1), ...
-                    pre(1),pre(2),pre(3),pre(4),post(1),post(2),post(3),post(4),post(5)};
-            end
-            for algorithm = baselines
-                match = strcmp({historical.tasks.algorithm},algorithm) & strcmp({historical.tasks.problem},name) & ...
-                    strcmp({historical.tasks.suite},task.suite) & [historical.tasks.seed]==task.seed & ...
-                    [historical.tasks.objectives]==task.objectives & [historical.tasks.population]==task.population & ...
-                    [historical.tasks.budget]==task.budget;
-                assert(nnz(match)==1,'Expected one matched task for %s on %s seed %d',algorithm,name,task.seed);
-                result = loadResult(root,historical.tasks(match));
-                post = scoreSet(result.decisions,result.objectives,branches,reference.pf);
-                row = row+1;
-                rows(row,:) = {name,task.seed,algorithm,task.budget,nan,nan,result.actual_fe,nan,nan,size(result.decisions,1), ...
-                    nan,nan,nan,nan,post(1),post(2),post(3),post(4),post(5)};
-            end
-            completed = completed+1;
-            fprintf('[%d/%d][%.2fs][completed] %s seed=%d stage2 FE=%d/%d/%d/%d\n', ...
-                completed,numel(tasks),toc(started),name,task.seed,evaluations(1:4));
+    if workers==1
+        for index = 1:numel(tasks)
+            [outcome, progress] = runPair(tasks(index),historical.tasks,root,cecRoot,platemo,paths,mechanisms,baselines);
+            rows{index} = outcome;
+            showProgress(progress);
+        end
+    else
+        pool = gcp('nocreate');
+        if isempty(pool)
+            pool = parpool('Processes',workers);
+            releasePool = onCleanup(@() delete(pool)); %#ok<NASGU>
+        end
+        assert(~isa(pool,'parallel.ThreadPool'),'Use a process-based MATLAB pool');
+        queue = parallel.pool.DataQueue;
+        afterEach(queue,@showProgress);
+        oldTasks = historical.tasks;
+        parfor (index = 1:numel(tasks), workers)
+            [outcome, progress] = runPair(tasks(index),oldTasks,root,cecRoot,platemo,paths,mechanisms,baselines);
+            rows{index} = outcome;
+            send(queue,progress);
         end
     end
-    runs = cell2table(rows,'VariableNames',{'problem','seed','method','budget','stage1_fe','stage2_fe','actual_fe', ...
+    runs = cell2table(vertcat(rows{:}),'VariableNames',{'problem','seed','method','budget','stage1_fe','stage2_fe','actual_fe', ...
         'donors','candidates','solutions','candidate_igdx','candidate_igd_plus','candidate_branch1_igdx', ...
-        'candidate_branch2_igdx','igdx','igd_plus','branch1_igdx','branch2_igdx','worst_branch_igdx'});
+        'candidate_branch2_igdx','igdx','igd_plus','branch1_igdx','branch2_igdx','worst_branch_igdx','decision_variables'});
     summary = groupsummary(runs,{'problem','method'},{'mean','std'}, ...
         {'actual_fe','stage2_fe','donors','solutions','candidate_igdx','candidate_igd_plus','candidate_branch1_igdx', ...
         'candidate_branch2_igdx','igdx','igd_plus','branch1_igdx','branch2_igdx','worst_branch_igdx'});
     comparisons = comparePairs(runs,problems,mechanisms(2:4),["v22",baselines]);
-    output = fullfile(root,'batches',batch,'stage2_mechanism_ablation');
+    output = fullfile(root,'batches',batch,report);
     if ~isfolder(output), mkdir(output); end
     writetable(runs,fullfile(output,'runs.csv'));
     writetable(summary,fullfile(output,'summary.csv'));
     writetable(comparisons,fullfile(output,'comparisons.csv'));
-    disp(summary(:,{'problem','method','mean_stage2_fe','mean_solutions','mean_igdx','mean_igd_plus'}));
+    preview = summary(ismember(summary.problem,["mmf14_a","mmf13_l"]),:);
+    disp(preview(:,{'problem','method','mean_stage2_fe','mean_solutions','mean_igdx','mean_igd_plus'}));
     fprintf('Saved paired ablation: %s\n',output);
+
+    function showProgress(progress)
+        completed = completed+1;
+        fprintf('[%d/%d][%.2fs][completed] %s seed=%d stage2 FE=%d/%d/%d/%d\n', ...
+            completed,numel(tasks),progress.seconds,progress.problem,progress.seed,progress.evaluations);
+    end
+end
+
+function [rows,progress] = runPair(task,oldTasks,root,cecRoot,platemo,paths,mechanisms,baselines)
+    started = tic;
+    addpath(paths{:});
+    name = string(task.problem);
+    saved = loadResult(root,task);
+    [problem,reference] = iePlatEMOProblem(task,cecRoot,platemo);
+    branches = referenceBranches(name,reference.ps);
+    trace = traceOriginal(problem,task,saved);
+    phase1FE = saved.round_history.fe(end);
+    stage2Limit = saved.combination.combination_evaluations;
+    boundWidth = problem.upper - problem.lower;
+    stream = RandStream('mt19937ar','Seed',task.seed);
+    coordinateBlocks = 1:problem.D;
+    linkedBlocks = coordinateBlocks;
+    linkedBlocks(end) = linkedBlocks(end-1);
+
+    founderX = trace.founder_decisions;
+    founderF = trace.founder_objectives;
+    [donorX,donorF] = islandRepresentatives(trace,boundWidth);
+    [multiX,multiF,multiFE] = evaluateCombinations(problem, ...
+        combinations(donorX,coordinateBlocks),donorX,donorF,stage2Limit,stream);
+    [blockX,blockF,blockFE] = evaluateCombinations(problem, ...
+        combinations(founderX,linkedBlocks),founderX,founderF,stage2Limit,stream);
+    [matchedX,matchedF,matchedFE] = evaluateCombinations(problem, ...
+        trace.candidate_decisions,founderX,founderF,blockFE,stream);
+    assert(multiFE == stage2Limit && matchedFE == blockFE,'Comparison evaluation counts differ');
+    local = localQuota((trace.candidate_decisions-problem.lower)./boundWidth,trace.candidate_objectives);
+    candidateX = {trace.candidate_decisions,multiX,blockX,trace.candidate_decisions,matchedX};
+    candidateF = {trace.candidate_objectives,multiF,blockF,trace.candidate_objectives,matchedF};
+    donorCounts = [size(founderX,1),size(donorX,1),repmat(size(founderX,1),1,3)];
+    evaluations = [stage2Limit,multiFE,blockFE,stage2Limit,matchedFE];
+    rows = cell(numel(mechanisms)+numel(baselines),20);
+    for method = 1:numel(mechanisms)
+        X = candidateX{method};
+        F = candidateF{method};
+        selected = NDSort(F,1)==1;
+        if mechanisms(method)=="local_quota"
+            assert(numel(local)==nnz(selected),'Local quota changed the output size');
+            selected = local;
+        end
+        assert(phase1FE + evaluations(method) <= task.budget,'Outcome exceeds the evaluation budget');
+        if mechanisms(method)=="local_quota"
+            pre = originalCandidateScore;
+        else
+            pre = scoreSet(X,F,reference,branches);
+        end
+        if mechanisms(method)=="v22", originalCandidateScore = pre; end
+        post = scoreSet(X(selected,:),F(selected,:),reference,branches);
+        rows(method,:) = {name,task.seed,mechanisms(method),task.budget,phase1FE,evaluations(method), ...
+            phase1FE+evaluations(method),donorCounts(method),size(X,1),size(X(selected,:),1), ...
+            pre(1),pre(2),pre(3),pre(4),post(1),post(2),post(3),post(4),post(5),problem.D};
+    end
+    for index = 1:numel(baselines)
+        algorithm = baselines(index);
+        match = strcmp({oldTasks.algorithm},algorithm) & strcmp({oldTasks.problem},name) & ...
+            strcmp({oldTasks.suite},task.suite) & [oldTasks.seed]==task.seed & ...
+            [oldTasks.objectives]==task.objectives & [oldTasks.population]==task.population & [oldTasks.budget]==task.budget;
+        assert(nnz(match)<=1,'Duplicate matched tasks for %s on %s seed %d',algorithm,name,task.seed);
+        if ~any(match) || ~isfile(resultPath(root,oldTasks(match))), continue; end
+        result = loadResult(root,oldTasks(match));
+        post = [result.metrics.igdx,result.metrics.igd_plus,branchScores(result.decisions,branches)];
+        rows(numel(mechanisms)+index,:) = {name,task.seed,algorithm,task.budget,nan,nan,result.actual_fe,nan,nan, ...
+            size(result.decisions,1),nan,nan,nan,nan,post(1),post(2),post(3),post(4),post(5),problem.D};
+    end
+    rows = rows(~cellfun(@isempty,rows(:,1)),:);
+    progress = struct('problem',name,'seed',task.seed,'seconds',toc(started),'evaluations',evaluations(1:4));
 end
 
 function result = loadResult(root,task)
-    file = fullfile(root,'runs',task.algorithm,task.id + ".mat");
+    file = resultPath(root,task);
     stored = load(file,'result');
     result = stored.result;
     assert(strcmp(result.task.id,task.id),'Stored result does not match its manifest: %s',file);
+end
+
+function file = resultPath(root,task)
+    file = fullfile(root,'runs',task.algorithm,task.id + ".mat");
 end
 
 function trace = traceOriginal(problem,task,saved)
@@ -227,18 +276,29 @@ end
 function branches = referenceBranches(problem,ps)
     if problem=="mmf14_a"
         first = ps(:,3)-0.5*sin(pi*ps(:,2)) < 0.25;
-    else
+    elseif problem=="mmf13_l"
         first = ps(:,2)+sqrt(ps(:,3)) < 1;
+    else
+        branches = {};
+        return;
     end
     assert(any(first) && any(~first),'Expected two reference branches');
     branches = {ps(first,:),ps(~first,:)};
 end
 
-function values = scoreSet(X,F,branches,pf)
-    first = pdist2(X,branches{1},'euclidean','Smallest',1);
-    second = pdist2(X,branches{2},'euclidean','Smallest',1);
-    igd = IGDp(SOLUTION(X,F,zeros(size(X,1),1)),pf);
-    values = [mean([first,second]),igd,mean(first),mean(second),max(mean(first),mean(second))];
+function values = scoreSet(X,F,reference,branches)
+    igdx = mean(pdist2(X,reference.ps,'euclidean','Smallest',1));
+    igd = IGDp(SOLUTION(X,F,zeros(size(X,1),1)),reference.pf);
+    values = [igdx,igd,branchScores(X,branches)];
+end
+
+function values = branchScores(X,branches)
+    values = [nan,nan,nan];
+    if isempty(branches), return; end
+    for branch = 1:2
+        values(branch) = mean(pdist2(X,branches{branch},'euclidean','Smallest',1));
+    end
+    values(3) = max(values(1:2));
 end
 
 function comparisons = comparePairs(runs,problems,methods,references)
@@ -252,17 +312,20 @@ function comparisons = comparePairs(runs,problems,methods,references)
             target = sortrows(runs(runs.problem==problem & runs.method==method,:),'seed');
             for baseline = baselines
                 old = sortrows(runs(runs.problem==problem & runs.method==baseline,:),'seed');
-                assert(isequal(target.seed,old.seed),'Seed pairing failed');
+                [paired,order] = ismember(target.seed,old.seed);
+                pairedTarget = target(paired,:);
+                old = old(order(paired),:);
                 for metric = metrics
-                    delta = target.(metric)-old.(metric);
+                    if startsWith(metric,["branch","worst"]) && ~ismember(problem,["mmf14_a","mmf13_l"]), continue; end
+                    delta = pairedTarget.(metric)-old.(metric);
                     row = row+1;
-                    rows(row,:) = {problem,method,baseline,metric,height(target),mean(target.(metric)), ...
-                        mean(old.(metric)),mean(delta),mean(target.(metric))/mean(old.(metric)), ...
+                    rows(row,:) = {problem,method,baseline,metric,height(pairedTarget),mean(pairedTarget.(metric)), ...
+                        mean(old.(metric)),mean(delta),mean(pairedTarget.(metric))/mean(old.(metric)), ...
                         nnz(delta< -1e-12),nnz(delta>1e-12)};
                 end
             end
         end
     end
-    comparisons = cell2table(rows,'VariableNames',{'problem','method','baseline','metric','paired_seeds', ...
+    comparisons = cell2table(rows(1:row,:),'VariableNames',{'problem','method','baseline','metric','paired_seeds', ...
         'method_mean','baseline_mean','mean_delta','mean_ratio','wins','losses'});
 end

@@ -11,6 +11,8 @@ function summary = run_ie_moeo_platemo(options)
         options.population (1,1) double = nan
         options.budget (1,1) double = nan
         options.founderCount (1,1) double = 6
+        options.representativesPerIsland (1,1) double {mustBeInteger,mustBePositive} = 3
+        options.founderArchive (1,1) logical = true
         options.expansionRadius (1,1) double = 1/6
         options.maxCombinationCandidates (1,1) double = 216
         options.localRounds (1,1) double = inf
@@ -38,7 +40,10 @@ function summary = run_ie_moeo_platemo(options)
     mkdir(scratch);
     cleanup = onCleanup(@() rmdir(scratch,'s')); %#ok<NASGU>
     archive = fullfile(cecSources, 'CEC2020 MMO test problems.zip');
-    sourceFiles = [listFiles(core); {mfilename('fullpath') + ".m"}; ...
+    multiSource = fullfile(core,'ieIEMOEOCombineRepresentatives.m');
+    sharedCore = listFiles(core);
+    sharedCore(strcmp(sharedCore,multiSource)) = [];
+    sourceFiles = [sharedCore; {mfilename('fullpath') + ".m"}; ...
         listFiles(fullfile(platemo,'Algorithms','Utility functions')); ...
         {fullfile(platemo,'Algorithms','ALGORITHM.m'); fullfile(platemo,'Problems','PROBLEM.m'); ...
          fullfile(platemo,'Problems','SOLUTION.m'); fullfile(platemo,'Metrics','HV.m'); fullfile(platemo,'Metrics','IGDp.m')}];
@@ -64,6 +69,9 @@ function summary = run_ie_moeo_platemo(options)
     if any(names == "teacher_v22_archive")
         archiveCommon = hashFiles(sourceFiles, false);
     end
+    if any(names == "teacher_v23_multi")
+        multiCommon = hashFiles([sourceFiles; {multiSource}], false, false);
+    end
     for name = names
         solver = registry.(name);
         solver.hash = '';
@@ -81,6 +89,8 @@ function summary = run_ie_moeo_platemo(options)
         taskSource = common;
         if strcmp(tasks(index).algorithm, 'teacher_v22_archive')
             taskSource = archiveCommon;
+        elseif strcmp(tasks(index).algorithm, 'teacher_v23_multi')
+            taskSource = multiCommon;
         end
         problemHash = "";
         if isfield(problemHashes, tasks(index).problem)
@@ -275,6 +285,7 @@ function tasks = makePlan(options)
     % Retain the existing task key and result directory when resuming a batch.
     algorithms(strcmpi(algorithms, "IEMOEO_v2.1")) = "teacher_v2_late_radius";
     algorithms(strcmpi(algorithms, "IEMOEO_v2.2")) = "teacher_v22_archive";
+    algorithms(strcmpi(algorithms, "IEMOEO_v2.3")) = "teacher_v23_multi";
     algorithms = unique(algorithms, 'stable');
     if ~isempty(options.problems), problems = unique(options.problems(:)', 'stable'); end
     if ~isempty(options.seeds), seeds = unique(options.seeds(:)', 'stable'); end
@@ -316,6 +327,10 @@ function tasks = makePlan(options)
                 if startsWith(algorithm,"teacher_")
                     settings = teacherSettings;
                 end
+                if algorithm=="teacher_v23_multi"
+                    settings.representativesPerIsland = options.representativesPerIsland;
+                    settings.founderArchive = options.founderArchive;
+                end
                 for seed = seeds
                     tasks(end+1) = struct('suite',char(options.suite),'algorithm',char(algorithm), ...
                         'problem',char(name),'objectives',nObj,'seed',seed,'population',population, ...
@@ -331,14 +346,15 @@ function files = listFiles(folder)
     files = arrayfun(@(entry) fullfile(entry.folder,entry.name),entries,'UniformOutput',false);
 end
 
-function digest = hashFiles(files, compatible)
+function digest = hashFiles(files, compatible, preserveArchive)
     if nargin < 2, compatible = true; end
+    if nargin < 3, preserveArchive = true; end
     hashes = strings(numel(files),1);
     for index = 1:numel(files)
         hashes(index) = fileHash(files{index});
         if compatible
             hashes(index) = iePlatEMOCachedSourceHash(hashes(index));
-        else
+        elseif preserveArchive
             hashes(index) = iePlatEMOCachedSourceHash(hashes(index), true);
         end
     end
@@ -380,4 +396,5 @@ function label = algorithmLabel(name)
     label = string(name);
     label(label == "teacher_v2_late_radius") = "IEMOEO_v2.1";
     label(label == "teacher_v22_archive") = "IEMOEO_v2.2";
+    label(label == "teacher_v23_multi") = "IEMOEO_v2.3";
 end

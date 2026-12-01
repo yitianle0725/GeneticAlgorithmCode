@@ -39,6 +39,9 @@ function result = ieRunPlatEMOTask(task, registry, scratch, platemo)
                 parameters = {'parameter', {task.algorithm, cfg.founderCount, cfg.expansionRadius, ...
                     cfg.maxCombinationCandidates, cfg.localRounds, cfg.crossoverProbability, cfg.crossoverEta, ...
                     proM, cfg.mutationEta}};
+                if strcmp(task.algorithm,'teacher_v23_multi')
+                    parameters{2} = [parameters{2}, {false,cfg.representativesPerIsland,cfg.founderArchive,task.seed}];
+                end
             end
             algorithm = feval(solver.entry, parameters{:}, 'save', 1, 'outputFcn', @(~, ~) []);
             try

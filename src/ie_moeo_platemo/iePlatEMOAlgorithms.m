@@ -5,7 +5,7 @@ function registry = iePlatEMOAlgorithms(platemo, cecSources, scratch, names, cec
         entry = '';
         folder = '';
         switch name
-            case {'teacher_v1','teacher_v2','teacher_v2_late_radius','teacher_v22_archive'}
+            case {'teacher_v1','teacher_v2','teacher_v2_late_radius','teacher_v22_archive','teacher_v23_multi'}
                 entry = 'IEMOEO';
             case 'nsga2'
                 entry = 'NSGAII'; folder = fullfile(algorithms, 'NSGA-II');

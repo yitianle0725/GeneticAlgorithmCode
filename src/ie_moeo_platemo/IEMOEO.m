@@ -18,15 +18,19 @@ classdef IEMOEO < ALGORITHM
 
     methods
         function main(Algorithm, Problem)
-            [variant, founderCount, initialRadius, candidateCap, roundCap, proC, disC, proM, disM, recordStudy] = ...
-                Algorithm.ParameterSet('IEMOEO_v2.1', 6, 1/6, 216, inf, 1, 30, 1, 20, false);
+            [variant, founderCount, initialRadius, candidateCap, roundCap, proC, disC, proM, disM, recordStudy, ...
+                representativesPerIsland, founderArchive, combinationSeed, studyLimit] = ...
+                Algorithm.ParameterSet('IEMOEO_v2.1', 6, 1/6, 216, inf, 1, 30, 1, 20, false, 3, true, [], []);
             if strcmpi(variant, 'IEMOEO_v2.1')
                 variant = 'teacher_v2_late_radius';
             end
             if strcmpi(variant, 'IEMOEO_v2.2')
                 variant = 'teacher_v22_archive';
             end
-            variant = validatestring(variant, {'teacher_v1', 'teacher_v2', 'teacher_v2_late_radius', 'teacher_v22_archive'});
+            if strcmpi(variant, 'IEMOEO_v2.3')
+                variant = 'teacher_v23_multi';
+            end
+            variant = validatestring(variant, {'teacher_v1','teacher_v2','teacher_v2_late_radius','teacher_v22_archive','teacher_v23_multi'});
             validateattributes(founderCount, {'numeric'}, {'scalar', 'integer', '>=', 2});
             validateattributes(candidateCap, {'numeric'}, {'scalar', 'integer', '>=', founderCount});
             validateattributes(initialRadius, {'numeric'}, {'scalar', 'positive', '<=', 2});
@@ -34,6 +38,7 @@ classdef IEMOEO < ALGORITHM
             validateattributes(proM, {'numeric'}, {'scalar', '>=', 0, '<=', Problem.D});
             validateattributes(disC, {'numeric'}, {'scalar', 'finite', '>=', 1});
             validateattributes(disM, {'numeric'}, {'scalar', 'finite', '>=', 1});
+            validateattributes(representativesPerIsland, {'numeric'}, {'scalar','integer','>=',1});
             if ~isequal(roundCap, inf)
                 validateattributes(roundCap, {'numeric'}, {'scalar', 'integer', 'positive'});
             end
@@ -41,8 +46,12 @@ classdef IEMOEO < ALGORITHM
                 && all(Problem.lower < Problem.upper), 'IEMOEO requires continuous variables and finite bounds');
 
             keepFounder = ~strcmp(variant, 'teacher_v1');
-            useArchive = strcmp(variant, 'teacher_v22_archive');
-            shrinkRadius = useArchive || strcmp(variant, 'teacher_v2_late_radius');
+            isMultiVersion = strcmp(variant, 'teacher_v23_multi');
+            useArchive = strcmp(variant, 'teacher_v22_archive') || (isMultiVersion && founderArchive);
+            balancedRounds = useArchive || isMultiVersion;
+            useMulti = isMultiVersion && representativesPerIsland>1;
+            collectFronts = recordStudy || useMulti;
+            shrinkRadius = balancedRounds || strcmp(variant, 'teacher_v2_late_radius');
             reused = founderCount * keepFounder;
             candidateCount = min(founderCount^Problem.D, candidateCap);
             localLimit = Problem.maxFE - (candidateCount - founderCount);
@@ -52,7 +61,7 @@ classdef IEMOEO < ALGORITHM
             fullRounds = floor((localLimit - founderCount) / roundCost);
             spare = mod(localLimit - founderCount, roundCost);
             if isfinite(roundCap)
-                assert(useArchive || roundCap <= fullRounds, 'FE budget cannot cover the requested local rounds');
+                assert(balancedRounds || roundCap <= fullRounds, 'FE budget cannot cover the requested local rounds');
                 fullRounds = min(roundCap, fullRounds);
                 spare = 0;
             elseif spare < 4 * founderCount - reused
@@ -67,12 +76,12 @@ classdef IEMOEO < ALGORITHM
             baselineRounds = fullRounds + (spare > 0);
             % Use the v2.1 FE checkpoints for the radius, including when the archive saves evaluations.
             roundLimit = baselineRounds;
-            if useArchive, roundLimit = roundCap; end
+            if balancedRounds, roundLimit = roundCap; end
             archiveCapacity = floor(splitIslands(Problem.N, founderCount) / 2);
             archives = repmat({SOLUTION.empty(1, 0)}, 1, founderCount);
             pastFounders = archives;
-            if recordStudy, islandFronts = archives; end
-            history = zeros(baselineRounds, 6 + useArchive);
+            if collectFronts, islandFronts = archives; end
+            history = zeros(baselineRounds, 6 + balancedRounds);
             variation = {proC, disC, proM, disM};
             founders = Problem.Initialization(founderCount);
             checkBoxConstraints(founders);
@@ -81,7 +90,7 @@ classdef IEMOEO < ALGORITHM
                 feBefore = Problem.FE;
                 available = localLimit - feBefore;
                 archiveSizes = zeros(1, founderCount);
-                if useArchive
+                if balancedRounds
                     if available < 3 * founderCount, break; end
                     for island = 1:founderCount
                         pastFounders{island} = archives{island};
@@ -121,32 +130,58 @@ classdef IEMOEO < ALGORITHM
                     end
                     front = find(NDSort(pool.objs, 1) == 1);
                     founders(island) = pool(front(randi(numel(front))));
-                    if recordStudy
+                    if collectFronts
                         islandFronts{island} = [islandFronts{island}, pool(front)]; %#ok<AGROW>
                     end
                 end
                 expansionCount = sum(parentSizes) - reused - sum(archiveSizes);
                 history(roundNumber, 1:6) = [roundNumber, Problem.FE, radius, expansionCount, sum(offspringSizes), reused];
-                if useArchive, history(roundNumber, 7) = sum(archiveSizes); end
+                if balancedRounds, history(roundNumber, 7) = sum(archiveSizes); end
             end
             names = {'round', 'fe', 'expansion_radius', 'expansion_evaluations', 'offspring_evaluations', 'reused_founders'};
-            if useArchive
+            if balancedRounds
                 assert(~isfinite(roundCap) || roundNumber == roundCap, 'FE budget cannot cover the requested local rounds');
                 names{end+1} = 'reused_archive';
             end
             Algorithm.roundHistory = array2table(history(1:roundNumber, :), 'VariableNames', names);
-            [population, Algorithm.combination] = combineFounders(Problem, founders, candidateCount, recordStudy);
-            if useArchive
-                Algorithm.combination.founder_decisions = founders.decs;
-                Algorithm.combination.founder_objectives = founders.objs;
+            state = struct();
+            if balancedRounds || collectFronts
+                state.founder_decisions = founders.decs;
+                state.founder_objectives = founders.objs;
+            end
+            if collectFronts
+                state.island_decisions = cellfun(@(points) points.decs, islandFronts, 'UniformOutput', false);
+                state.island_objectives = cellfun(@(points) points.objs, islandFronts, 'UniformOutput', false);
+            end
+            if useMulti
+                limit = combinationLimit(state.founder_decisions,candidateCount,Problem.maxFE-Problem.FE);
+                if ~isempty(studyLimit), limit = min(studyLimit,Problem.maxFE-Problem.FE); end
+                stream = RandStream.getGlobalStream;
+                if ~isempty(combinationSeed), stream = RandStream('mt19937ar','Seed',combinationSeed); end
+                [population,Algorithm.combination] = ieIEMOEOCombineRepresentatives(Problem,state,representativesPerIsland,limit,stream);
+            else
+                [population,Algorithm.combination] = combineFounders(Problem,founders,candidateCount,recordStudy);
+            end
+            if isfield(state,'founder_decisions')
+                Algorithm.combination.founder_decisions = state.founder_decisions;
+                Algorithm.combination.founder_objectives = state.founder_objectives;
             end
             if recordStudy
-                Algorithm.combination.island_decisions = cellfun(@(points) points.decs, islandFronts, 'UniformOutput', false);
-                Algorithm.combination.island_objectives = cellfun(@(points) points.objs, islandFronts, 'UniformOutput', false);
+                Algorithm.combination.island_decisions = state.island_decisions;
+                Algorithm.combination.island_objectives = state.island_objectives;
             end
             Algorithm.NotTerminated(population);
         end
     end
+end
+
+function limit = combinationLimit(founders,candidateCount,remaining)
+    uniqueFounders = size(unique(founders,'rows'),1);
+    if size(founders,1)^size(founders,2)==candidateCount
+        counts = arrayfun(@(d) numel(unique(founders(:,d))),1:size(founders,2));
+        candidateCount = prod(counts);
+    end
+    limit = min(remaining,candidateCount-uniqueFounders);
 end
 
 function sizes = splitIslands(total, islandCount)
