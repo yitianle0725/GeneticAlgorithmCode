@@ -43,7 +43,9 @@ end
 function path = matchFile(folder, name)
     files = dir(folder);
     index = strcmpi({files.name}, name);
-    assert(nnz(index) == 1, 'Cannot find %s in %s', name, folder);
+    if nnz(index) ~= 1
+        error('IEPlatEMO:CECFiles', 'Cannot find a unique %s in %s', name, folder);
+    end
     path = fullfile(folder, files(index).name);
 end
 

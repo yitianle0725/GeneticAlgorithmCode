@@ -23,7 +23,10 @@ classdef IEMOEO < ALGORITHM
             if strcmpi(variant, 'IEMOEO_v2.1')
                 variant = 'teacher_v2_late_radius';
             end
-            variant = validatestring(variant, {'teacher_v1', 'teacher_v2', 'teacher_v2_late_radius'});
+            if strcmpi(variant, 'IEMOEO_v2.2')
+                variant = 'teacher_v22_archive';
+            end
+            variant = validatestring(variant, {'teacher_v1', 'teacher_v2', 'teacher_v2_late_radius', 'teacher_v22_archive'});
             validateattributes(founderCount, {'numeric'}, {'scalar', 'integer', '>=', 2});
             validateattributes(candidateCap, {'numeric'}, {'scalar', 'integer', '>=', founderCount});
             validateattributes(initialRadius, {'numeric'}, {'scalar', 'positive', '<=', 2});
@@ -38,7 +41,8 @@ classdef IEMOEO < ALGORITHM
                 && all(Problem.lower < Problem.upper), 'IEMOEO requires continuous variables and finite bounds');
 
             keepFounder = ~strcmp(variant, 'teacher_v1');
-            shrinkRadius = strcmp(variant, 'teacher_v2_late_radius');
+            useArchive = strcmp(variant, 'teacher_v22_archive');
+            shrinkRadius = useArchive || strcmp(variant, 'teacher_v2_late_radius');
             reused = founderCount * keepFounder;
             candidateCount = min(founderCount^Problem.D, candidateCap);
             localLimit = Problem.maxFE - (candidateCount - founderCount);
@@ -48,8 +52,8 @@ classdef IEMOEO < ALGORITHM
             fullRounds = floor((localLimit - founderCount) / roundCost);
             spare = mod(localLimit - founderCount, roundCost);
             if isfinite(roundCap)
-                assert(roundCap <= fullRounds, 'FE budget cannot cover the requested local rounds');
-                fullRounds = roundCap;
+                assert(useArchive || roundCap <= fullRounds, 'FE budget cannot cover the requested local rounds');
+                fullRounds = min(roundCap, fullRounds);
                 spare = 0;
             elseif spare < 4 * founderCount - reused
                 spare = 0;
@@ -60,27 +64,54 @@ classdef IEMOEO < ALGORITHM
                 lastRoundCost = spare;
             end
             lastRoundStart = localFE - lastRoundCost;
-            count = fullRounds + (spare > 0);
-            history = zeros(count, 6);
+            baselineRounds = fullRounds + (spare > 0);
+            % Use the v2.1 FE checkpoints for the radius, including when the archive saves evaluations.
+            roundLimit = baselineRounds;
+            if useArchive, roundLimit = roundCap; end
+            archiveCapacity = floor(splitIslands(Problem.N, founderCount) / 2);
+            archives = repmat({SOLUTION.empty(1, 0)}, 1, founderCount);
+            pastFounders = archives;
+            history = zeros(baselineRounds, 6 + useArchive);
             variation = {proC, disC, proM, disM};
             founders = Problem.Initialization(founderCount);
             checkBoxConstraints(founders);
-            for roundNumber = 1:count
+            roundNumber = 0;
+            while roundNumber < roundLimit
                 feBefore = Problem.FE;
                 available = localLimit - feBefore;
-                parentCount = min(Problem.N, floor((available + reused) / 2));
-                expansionCount = parentCount - reused;
-                offspringCount = min(Problem.N, available - expansionCount);
-                parentSizes = splitIslands(parentCount, founderCount);
-                offspringSizes = splitIslands(offspringCount, founderCount);
+                archiveSizes = zeros(1, founderCount);
+                if useArchive
+                    if available < 3 * founderCount, break; end
+                    for island = 1:founderCount
+                        pastFounders{island} = archives{island};
+                        if ~isempty(archives{island})
+                            matches = all(archives{island}.decs == founders(island).dec, 2);
+                            pastFounders{island} = archives{island}(~matches);
+                        end
+                    end
+                    [parentSizes, archiveSizes] = planArchiveRound(Problem.N, available, cellfun(@numel, pastFounders));
+                    offspringSizes = parentSizes;
+                else
+                    parentCount = min(Problem.N, floor((available + reused) / 2));
+                    offspringCount = min(Problem.N, available - (parentCount - reused));
+                    parentSizes = splitIslands(parentCount, founderCount);
+                    offspringSizes = splitIslands(offspringCount, founderCount);
+                end
+                roundNumber = roundNumber + 1;
                 radius = initialRadius;
                 usedFE = feBefore - founderCount;
                 if shrinkRadius && usedFE > .7 * localFE
-                    progress = min(1, (usedFE - .7 * localFE) / (lastRoundStart - .7 * localFE));
+                    progress = min(1, (usedFE - .7 * localFE) / max(lastRoundStart - .7 * localFE, eps));
                     radius = initialRadius * (1 - .75 * progress);
                 end
                 for island = 1:founderCount
-                    parents = expandIsland(Problem, founders(island), parentSizes(island), radius, keepFounder);
+                    prior = pastFounders{island};
+                    archivedParents = prior(end - archiveSizes(island) + 1:end);
+                    parents = expandIsland(Problem, founders(island), parentSizes(island), radius, keepFounder, archivedParents);
+                    if useArchive
+                        queue = [prior, founders(island)];
+                        archives{island} = queue(max(1, end - archiveCapacity(island) + 1):end);
+                    end
                     children = breedIsland(Problem, parents, offspringSizes(island), variation);
                     checkBoxConstraints(children);
                     pool = children;
@@ -90,11 +121,21 @@ classdef IEMOEO < ALGORITHM
                     front = find(NDSort(pool.objs, 1) == 1);
                     founders(island) = pool(front(randi(numel(front))));
                 end
-                history(roundNumber, :) = [roundNumber, Problem.FE, radius, expansionCount, offspringCount, reused];
+                expansionCount = sum(parentSizes) - reused - sum(archiveSizes);
+                history(roundNumber, 1:6) = [roundNumber, Problem.FE, radius, expansionCount, sum(offspringSizes), reused];
+                if useArchive, history(roundNumber, 7) = sum(archiveSizes); end
             end
-            Algorithm.roundHistory = array2table(history, 'VariableNames', ...
-                {'round', 'fe', 'expansion_radius', 'expansion_evaluations', 'offspring_evaluations', 'reused_founders'});
+            names = {'round', 'fe', 'expansion_radius', 'expansion_evaluations', 'offspring_evaluations', 'reused_founders'};
+            if useArchive
+                assert(~isfinite(roundCap) || roundNumber == roundCap, 'FE budget cannot cover the requested local rounds');
+                names{end+1} = 'reused_archive';
+            end
+            Algorithm.roundHistory = array2table(history(1:roundNumber, :), 'VariableNames', names);
             [population, Algorithm.combination] = combineFounders(Problem, founders, candidateCount);
+            if useArchive
+                Algorithm.combination.founder_decisions = founders.decs;
+                Algorithm.combination.founder_objectives = founders.objs;
+            end
             Algorithm.NotTerminated(population);
         end
     end
@@ -104,14 +145,41 @@ function sizes = splitIslands(total, islandCount)
     sizes = floor(total / islandCount) + ((1:islandCount) <= mod(total, islandCount));
 end
 
-function parents = expandIsland(problem, founder, sizeOfIsland, radius, keepFounder)
+function [sizes, archived] = planArchiveRound(population, available, archiveCounts)
+    islandCount = numel(archiveCounts);
+    low = 2 * islandCount;
+    high = population;
+    [fits, sizes, archived] = roundFits(high);
+    if fits, return; end
+    while low < high
+        total = ceil((low + high) / 2);
+        if roundFits(total)
+            low = total;
+        else
+            high = total - 1;
+        end
+    end
+    [~, sizes, archived] = roundFits(low);
+
+    function [fits, sizes, archived] = roundFits(total)
+        sizes = splitIslands(total, islandCount);
+        % One slot for the current founder and at least one fresh perturbation.
+        archived = min(archiveCounts, min(floor(sizes / 2), sizes - 2));
+        fits = 2 * total - islandCount - sum(archived) <= available;
+    end
+end
+
+function parents = expandIsland(problem, founder, sizeOfIsland, radius, keepFounder, archivedParents)
     width = (problem.upper - problem.lower) / 2;
-    offsets = (2 * rand(sizeOfIsland - keepFounder, problem.D) - 1) .* (radius * width);
+    offsets = (2 * rand(sizeOfIsland - keepFounder - numel(archivedParents), problem.D) - 1) .* (radius * width);
     expanded = min(max(founder.dec + offsets, problem.lower), problem.upper);
     parents = problem.Evaluation(expanded);
     checkBoxConstraints(parents);
     if keepFounder
         parents = [founder, parents];
+    end
+    if ~isempty(archivedParents)
+        parents = [parents, archivedParents];
     end
 end
 

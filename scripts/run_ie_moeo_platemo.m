@@ -19,6 +19,7 @@ function summary = run_ie_moeo_platemo(options)
         options.mutationProbabilityPerVariable double = []
         options.mutationEta (1,1) double = 20
         options.cecProtocol (1,1) string {mustBeMember(options.cecProtocol, ["official","rhea"])} = "rhea"
+        options.workers (1,1) double {mustBeInteger, mustBePositive} = 1
         options.dryRun (1,1) logical = false
     end
     repo = fileparts(fileparts(mfilename('fullpath')));
@@ -26,11 +27,14 @@ function summary = run_ie_moeo_platemo(options)
     platemo = fullfile(cecSources, 'platemo', 'PlatEMO');
     core = fullfile(repo, 'src', 'ie_moeo_platemo');
     adapters = fullfile(repo, 'src', 'ie_moeo_experiment', 'matlab');
-    addpath(core, adapters, fullfile(platemo,'Problems'), fullfile(platemo,'Algorithms'), ...
-        fullfile(platemo,'Algorithms','Utility functions'), fullfile(platemo,'Metrics'));
+    paths = {core, adapters, fullfile(platemo,'Problems'), fullfile(platemo,'Algorithms'), ...
+        fullfile(platemo,'Algorithms','Utility functions'), fullfile(platemo,'Metrics')};
+    addpath(paths{:});
     assert(~isempty(regexp(options.batch, '^[a-zA-Z0-9][a-zA-Z0-9_-]*$', 'once')), 'Invalid batch name');
     tasks = makePlan(options);
-    scratch = tempname;
+    stagingRoot = fullfile(cecSources, 'cache', 'staged');
+    if ~isfolder(stagingRoot), mkdir(stagingRoot); end
+    scratch = tempname(stagingRoot);
     mkdir(scratch);
     cleanup = onCleanup(@() rmdir(scratch,'s')); %#ok<NASGU>
     archive = fullfile(cecSources, 'CEC2020 MMO test problems.zip');
@@ -39,9 +43,10 @@ function summary = run_ie_moeo_platemo(options)
         {fullfile(platemo,'Algorithms','ALGORITHM.m'); fullfile(platemo,'Problems','PROBLEM.m'); ...
          fullfile(platemo,'Problems','SOLUTION.m'); fullfile(platemo,'Metrics','HV.m'); fullfile(platemo,'Metrics','IGDp.m')}];
     problemHashes = struct();
+    cecRoot = '';
     if options.suite == "cec2020"
         assert(isfile(archive), 'Missing official CEC2020 archive %s', archive);
-        unzip(archive, scratch);
+        cecRoot = iePlatEMOCECArchive(archive, fileparts(stagingRoot), fileHash(archive));
         sourceFiles = [sourceFiles; {archive; fullfile(adapters,'IECEC2020Problem.m'); fullfile(adapters,'IELegacyGlobal.m')}];
     elseif options.suite == "standard"
         for problem = unique(string({tasks.problem}))
@@ -51,8 +56,14 @@ function summary = run_ie_moeo_platemo(options)
         end
     end
     names = unique(string({tasks.algorithm}), 'stable');
-    registry = iePlatEMOAlgorithms(platemo, cecSources, scratch, names);
+    registry = iePlatEMOAlgorithms(platemo, cecSources, scratch, names, cecRoot);
+    if isfield(registry, 'hrea')
+        registry.hrea = stageHREA(registry.hrea, scratch);
+    end
     common = hashFiles(sourceFiles);
+    if any(names == "teacher_v22_archive")
+        archiveCommon = hashFiles(sourceFiles, false);
+    end
     for name = names
         solver = registry.(name);
         solver.hash = '';
@@ -67,11 +78,15 @@ function summary = run_ie_moeo_platemo(options)
     end
     for index = 1:numel(tasks)
         solver = registry.(tasks(index).algorithm);
+        taskSource = common;
+        if strcmp(tasks(index).algorithm, 'teacher_v22_archive')
+            taskSource = archiveCommon;
+        end
         problemHash = "";
         if isfield(problemHashes, tasks(index).problem)
             problemHash = problemHashes.(tasks(index).problem);
         end
-        tasks(index).id = hashText(jsonencode(tasks(index)) + "|" + common + "|" + problemHash + ...
+        tasks(index).id = hashText(jsonencode(tasks(index)) + "|" + taskSource + "|" + problemHash + ...
             "|" + solver.hash + "|" + version);
     end
     fprintf('PlatEMO batch %s | %d tasks\n', options.batch, numel(tasks));
@@ -97,37 +112,7 @@ function summary = run_ie_moeo_platemo(options)
     else
         save(manifest,'tasks');
     end
-    results = cell(numel(tasks),1);
-    failures = strings(0,1);
-    for index = 1:numel(tasks)
-        task = tasks(index);
-        label = algorithmLabel(task.algorithm);
-        target = fullfile(root, 'runs', task.algorithm, task.id + ".mat");
-        try
-            status = 'reused';
-            if isfile(target)
-                stored = load(target,'result');
-                result = stored.result;
-            else
-                result = ieRunPlatEMOTask(task, registry, scratch, platemo);
-                output = fileparts(target);
-                if ~isfolder(output), mkdir(output); end
-                temporary = [tempname(output), '.mat'];
-                save(temporary, 'result');
-                movefile(temporary, target, 'f');
-                status = 'completed';
-            end
-            results{index} = resultRow(result);
-            fprintf('[%d/%d][%.2fs][%s] %s %s M=%d seed=%d FE=%d/%d\n', index, numel(tasks), ...
-                result.runtime_seconds, status, label, task.problem, task.objectives, task.seed, ...
-                result.actual_fe, task.budget);
-        catch failure
-            message = sprintf('%s %s M=%d seed=%d: %s', label, task.problem, task.objectives, ...
-                task.seed, getReport(failure, 'extended', 'hyperlinks', 'off'));
-            failures(end+1) = string(message); %#ok<AGROW>
-            fprintf(2,'[%d/%d][failed] %s\n',index,numel(tasks),message);
-        end
-    end
+    [results, failures] = runTasks(tasks, root, registry, cecRoot, platemo, paths, options.workers);
     results = results(~cellfun(@isempty,results));
     if ~isempty(results)
         summary = vertcat(results{:});
@@ -138,6 +123,134 @@ function summary = run_ie_moeo_platemo(options)
     summaryByProblem = groupsummary(summary, {'algorithm','problem','objectives'}, {'mean','std'}, ...
         {'igdx','igdf','igd_plus','inverse_psp','inverse_hv','actual_fe','runtime_seconds'});
     writetable(summaryByProblem,fullfile(directory,'summary.csv'));
+end
+
+function solver = stageHREA(solver, scratch)
+    files = {'EnvironmentalSelection.m', 'ArchiveUpdate.m'};
+    originals = ["b1b0e5d347ad6a685f5f30d00998a906f51255afdeb4e3f47efe6184f98e14b4", ...
+                 "0dac2b542691e51424fd861da819890ec08913d445b9d088608b3b61153877c0"];
+    for index = 1:numel(files)
+        if fileHash(fullfile(solver.folder, files{index})) ~= originals(index)
+            fprintf('HREA: using the installed source for this PlatEMO revision\n');
+            return;
+        end
+    end
+    scriptFolder = fileparts(mfilename('fullpath'));
+    fastFolder = fullfile(scriptFolder, 'private', 'hrea');
+    destination = fullfile(scratch, 'hrea');
+    copyfile(solver.folder, destination);
+    for index = 1:numel(files)
+        copyfile(fullfile(fastFolder, files{index}), fullfile(destination, files{index}), 'f');
+    end
+    solver.folder = destination;
+    solver.variant = 'cached_neighbors';
+    fprintf('HREA: matrix-based selection and cached archive neighbors enabled\n');
+end
+
+function [rows, failures] = runTasks(tasks, root, registry, cecRoot, platemo, paths, workers)
+    count = numel(tasks);
+    rows = cell(count,1);
+    errors = strings(count,1);
+    cached = arrayfun(@(task) isfile(runFile(root, task)), tasks);
+    pending = find(~cached);
+    processed = 0;
+    fprintf('Reused on disk: %d | Pending: %d | Requested workers: %d\n', nnz(cached), numel(pending), workers);
+    for index = find(cached)
+        store(index, executeTask(tasks(index), root, registry, cecRoot, platemo, paths));
+    end
+    active = min(workers, numel(pending));
+    if active <= 1
+        for index = pending
+            store(index, executeTask(tasks(index), root, registry, cecRoot, platemo, paths));
+        end
+    else
+        assert(exist('parpool','file') == 2 && license('test','Distrib_Computing_Toolbox'), ...
+            'workers > 1 requires Parallel Computing Toolbox. Set workers=1 for a sequential run.');
+        pool = gcp('nocreate');
+        if isempty(pool)
+            pool = parpool('Processes', active);
+            releasePool = onCleanup(@() delete(pool)); %#ok<NASGU>
+        else
+            assert(~isa(pool,'parallel.ThreadPool'), 'Use a process-based MATLAB pool for these experiments.');
+            active = min(active, pool.NumWorkers);
+        end
+        futures = parallel.FevalFuture.empty;
+        slots = pending(1:active);
+        next = active + 1;
+        try
+            for slot = 1:active
+                futures(slot) = submit(slots(slot));
+            end
+            while ~isempty(futures)
+                [slot, outcome] = fetchNext(futures);
+                store(slots(slot), outcome);
+                if next <= numel(pending)
+                    slots(slot) = pending(next);
+                    futures(slot) = submit(slots(slot));
+                    next = next + 1;
+                else
+                    futures(slot) = [];
+                    slots(slot) = [];
+                end
+            end
+        catch failure
+            cancel(futures);
+            rethrow(failure);
+        end
+    end
+    failures = errors(errors ~= "");
+
+    function future = submit(index)
+        future = parfeval(pool, @executeTask, 1, tasks(index), root, registry, cecRoot, platemo, paths);
+    end
+
+    function store(index, outcome)
+        task = tasks(index);
+        label = algorithmLabel(task.algorithm);
+        processed = processed + 1;
+        if isempty(outcome.error)
+            result = outcome.result;
+            rows{index} = resultRow(result, outcome.status);
+            fprintf('[%d/%d][%.2fs][%s] %s %s M=%d seed=%d FE=%d/%d\n', processed, count, ...
+                result.runtime_seconds, outcome.status, label, task.problem, task.objectives, task.seed, ...
+                result.actual_fe, task.budget);
+        else
+            message = sprintf('%s %s M=%d seed=%d: %s', label, task.problem, task.objectives, ...
+                task.seed, outcome.error);
+            errors(index) = string(message);
+            fprintf(2,'[%d/%d][failed] %s\n',processed,count,message);
+        end
+    end
+end
+
+function outcome = executeTask(task, root, registry, cecRoot, platemo, paths)
+    outcome = struct('status', 'reused', 'result', [], 'error', '');
+    target = runFile(root, task);
+    try
+        if isfile(target)
+            stored = load(target,'result');
+            outcome.result = stored.result;
+            return;
+        end
+        addpath(paths{:});
+        result = ieRunPlatEMOTask(task, registry, cecRoot, platemo);
+        solver = registry.(task.algorithm);
+        if isfield(solver, 'variant'), result.solver_variant = solver.variant; end
+        output = fileparts(target);
+        if ~isfolder(output), mkdir(output); end
+        temporary = [tempname(output), '.mat'];
+        save(temporary, 'result');
+        movefile(temporary, target, 'f');
+        outcome.result = result;
+        outcome.status = 'completed';
+    catch failure
+        if strcmp(failure.identifier, 'IEPlatEMO:CECFiles'), rethrow(failure); end
+        outcome.error = getReport(failure, 'extended', 'hyperlinks', 'off');
+    end
+end
+
+function target = runFile(root, task)
+    target = fullfile(root, 'runs', task.algorithm, task.id + ".mat");
 end
 
 function tasks = makePlan(options)
@@ -161,6 +274,7 @@ function tasks = makePlan(options)
     if ~isempty(options.algorithms), algorithms = options.algorithms(:)'; end
     % Retain the existing task key and result directory when resuming a batch.
     algorithms(strcmpi(algorithms, "IEMOEO_v2.1")) = "teacher_v2_late_radius";
+    algorithms(strcmpi(algorithms, "IEMOEO_v2.2")) = "teacher_v22_archive";
     algorithms = unique(algorithms, 'stable');
     if ~isempty(options.problems), problems = unique(options.problems(:)', 'stable'); end
     if ~isempty(options.seeds), seeds = unique(options.seeds(:)', 'stable'); end
@@ -217,16 +331,23 @@ function files = listFiles(folder)
     files = arrayfun(@(entry) fullfile(entry.folder,entry.name),entries,'UniformOutput',false);
 end
 
-function digest = hashFiles(files)
+function digest = hashFiles(files, compatible)
+    if nargin < 2, compatible = true; end
     hashes = strings(numel(files),1);
     for index = 1:numel(files)
-        handle = fopen(files{index},'rb');
-        assert(handle > 0,'Cannot open %s',files{index});
-        bytes = fread(handle,inf,'*uint8');
-        fclose(handle);
-        hashes(index) = iePlatEMOCachedSourceHash(hashBytes(bytes));
+        hashes(index) = fileHash(files{index});
+        if compatible
+            hashes(index) = iePlatEMOCachedSourceHash(hashes(index));
+        end
     end
     digest = hashText(strjoin(hashes, '|'));
+end
+
+function digest = fileHash(filename)
+    handle = fopen(filename, 'rb');
+    assert(handle > 0, 'Cannot open %s', filename);
+    closeFile = onCleanup(@() fclose(handle)); %#ok<NASGU>
+    digest = hashBytes(fread(handle, inf, '*uint8'));
 end
 
 function digest = hashText(value)
@@ -239,18 +360,22 @@ function digest = hashBytes(bytes)
     digest = string(lower(reshape(dec2hex(typecast(hasher.digest(),'uint8'),2).',1,[])));
 end
 
-function row = resultRow(result)
+function row = resultRow(result, status)
     task = result.task;
     metrics = result.metrics;
+    variant = "original";
+    if isfield(result,'solver_variant'), variant = string(result.solver_variant); end
     row = table(algorithmLabel(task.algorithm),string(task.problem),task.objectives,task.seed,task.population, ...
         result.actual_population,task.budget,result.actual_fe,result.runtime_seconds, ...
         string(result.termination),numel(result.objectives(:,1)), ...
-        metrics.igdx,metrics.igdf,metrics.igd_plus,metrics.inverse_psp,metrics.inverse_hv, ...
+        metrics.igdx,metrics.igdf,metrics.igd_plus,metrics.inverse_psp,metrics.inverse_hv,string(status),variant, ...
         'VariableNames', {'algorithm','problem','objectives','seed','population','actual_population', ...
-        'budget','actual_fe','runtime_seconds','termination','solutions','igdx','igdf','igd_plus','inverse_psp','inverse_hv'});
+        'budget','actual_fe','runtime_seconds','termination','solutions','igdx','igdf','igd_plus','inverse_psp','inverse_hv', ...
+        'execution','solver_variant'});
 end
 
 function label = algorithmLabel(name)
     label = string(name);
     label(label == "teacher_v2_late_radius") = "IEMOEO_v2.1";
+    label(label == "teacher_v22_archive") = "IEMOEO_v2.2";
 end

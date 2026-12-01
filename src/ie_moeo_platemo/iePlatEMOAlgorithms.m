@@ -1,11 +1,11 @@
-function registry = iePlatEMOAlgorithms(platemo, cecSources, scratch, names)
+function registry = iePlatEMOAlgorithms(platemo, cecSources, scratch, names, cecRoot)
     algorithms = fullfile(platemo, 'Algorithms', 'Multi-objective optimization');
     registry = struct();
     for name = names
         entry = '';
         folder = '';
         switch name
-            case {'teacher_v1','teacher_v2','teacher_v2_late_radius'}
+            case {'teacher_v1','teacher_v2','teacher_v2_late_radius','teacher_v22_archive'}
                 entry = 'IEMOEO';
             case 'nsga2'
                 entry = 'NSGAII'; folder = fullfile(algorithms, 'NSGA-II');
@@ -16,7 +16,7 @@ function registry = iePlatEMOAlgorithms(platemo, cecSources, scratch, names)
             case 'age_moea_ii'
                 entry = 'AGEMOEAII'; folder = fullfile(algorithms, 'AGE-MOEA-II');
             case 'mo_ring_pso_scd'
-                entry = 'MO_Ring_PSO_SCD'; folder = fullfile(scratch, 'An example to use these MMO test problems');
+                entry = 'MO_Ring_PSO_SCD'; folder = fullfile(cecRoot, 'An example to use these MMO test problems');
             case 'trimoeatar'
                 entry = 'TriMOEATAR'; folder = fullfile(algorithms, 'TriMOEA-TA&R');
             case 'hrea'

@@ -143,8 +143,21 @@ $matlabExe = 'E:\Matlab\R2025b\bin\matlab.exe'
 
 每次运行在 `results/ie_moeo_platemo/runs/` 保存决策、目标、实际 FE、指标和 IE-MOEO 的局部轮次与末轮组合统计。
 批次目录保存 `runs.csv` 和按算法、问题和目标数分组的 `summary.csv`。同配置可跨批次复用，修改配置后使用新批次名。
-入口当前在单个 MATLAB 进程内顺序执行。指定的预算是 FE 上限，NSGA-III、RVEA 等方法可能根据参考方向调整实际种群，
+默认 `workers=1` 顺序执行。装有 Parallel Computing Toolbox 时，`workers=2` 使用两个 MATLAB 工作进程，按完成顺序
+打印进度。续跑先加载已完成任务，再把余下任务交给工作进程。指定的预算是 FE 上限，NSGA-III、RVEA 等方法可能根据参考方向调整实际种群，
 下一个完整操作超出预算时保留最后完整种群。`actual_population`、`actual_fe` 和 `termination` 用于核对这些差异。
+
+CEC2020 的官方数据按压缩包指纹缓存到 `data/cec2020/cache/archives/`，开跑前检查 24 道题的目标函数和参考 PS/PF。
+已校验的 PlatEMO HREA 版本使用矩阵化环境选择，并在档案删点时复用邻居距离。`runs.csv` 的 `execution` 标记本批次
+新跑或复用，`solver_variant` 标记 HREA 的实现。复用行的耗时取自原运行，比较加速效果时应区分这些记录。
+
+九算法 CEC2020 正式批次可以用以下命令续跑，已有结果继续复用。档案加速后，本机的代表任务在工作池启动后以两个进程运行更快。
+
+```powershell
+$matlabExe = 'E:\Matlab\R2025b\bin\matlab.exe'
+$methods = "string({'IEMOEO_v2.1','nsga2','nsga3','rvea','mo_ring_pso_scd','trimoeatar','dneal','mmoea_dc','hrea'})"
+& $matlabExe -wait -batch "addpath('scripts'); run_ie_moeo_platemo(suite='cec2020',preset='formal',cecProtocol='rhea',batch='platemo_cec_9alg_formal',algorithms=$methods,workers=2);"
+```
 
 PlatEMO 原生实现沿用独立孤岛进化、代表选择、半径递减和一次末轮组合。随机数流与 SBX、PM 的实现细节随平台变化，
 正式对比应使用同一原生批次的结果。标准组采用 PlatEMO 的 PF 参考采样，IGDX 和 1/PSP 在没有相应 PS 指标定义的
