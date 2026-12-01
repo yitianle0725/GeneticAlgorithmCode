@@ -1,5 +1,16 @@
-function digest = iePlatEMOCachedSourceHash(digest)
+function digest = iePlatEMOCachedSourceHash(digest, archive)
 % Exact revisions that preserve the benchmark and solver results.
+    if nargin < 2, archive = false; end
+    % The optional study trace leaves the ordinary v2.2 trajectory unchanged.
+    switch digest
+        case {"e2a94737699db4c400eedd82a30603502fa2e5d1fbe398a8beaf74fc21b0250c", ...
+              "c4f868b34b7a320dccedb1342f24091ac94b6b1ac6d272d33e24e550485fb10e"}
+            digest = "1c601aa07a13b9a262eb6de0b3b6e67bbfa58d789023066bba483a2209681661";
+        case {"3c94656c1ffbe9a24072303e739884e4c273c6db22ae1c3b2c3918ef6ff82a18", ...
+              "a3aec78080388d17e984a8d19b9a88714ab3ffbc82c706ee397c70b56a9f52dc"}
+            digest = "de4bad8f6856061b0693bbadc7ac3dc7c7115514803f8c3a31dc70d0aa7ff346";
+    end
+    if archive, return; end
     switch digest
         % v2.2 uses raw digests. These aliases preserve the earlier task ids.
         case {"529b8bea22f9017898870155616e01a24d65ede65a49da00430fb4bafe68b330", ...

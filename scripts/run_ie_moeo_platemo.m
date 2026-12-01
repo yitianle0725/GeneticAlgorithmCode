@@ -338,6 +338,8 @@ function digest = hashFiles(files, compatible)
         hashes(index) = fileHash(files{index});
         if compatible
             hashes(index) = iePlatEMOCachedSourceHash(hashes(index));
+        else
+            hashes(index) = iePlatEMOCachedSourceHash(hashes(index), true);
         end
     end
     digest = hashText(strjoin(hashes, '|'));

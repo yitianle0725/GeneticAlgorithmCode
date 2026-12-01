@@ -18,8 +18,8 @@ classdef IEMOEO < ALGORITHM
 
     methods
         function main(Algorithm, Problem)
-            [variant, founderCount, initialRadius, candidateCap, roundCap, proC, disC, proM, disM] = ...
-                Algorithm.ParameterSet('IEMOEO_v2.1', 6, 1/6, 216, inf, 1, 30, 1, 20);
+            [variant, founderCount, initialRadius, candidateCap, roundCap, proC, disC, proM, disM, recordStudy] = ...
+                Algorithm.ParameterSet('IEMOEO_v2.1', 6, 1/6, 216, inf, 1, 30, 1, 20, false);
             if strcmpi(variant, 'IEMOEO_v2.1')
                 variant = 'teacher_v2_late_radius';
             end
@@ -71,6 +71,7 @@ classdef IEMOEO < ALGORITHM
             archiveCapacity = floor(splitIslands(Problem.N, founderCount) / 2);
             archives = repmat({SOLUTION.empty(1, 0)}, 1, founderCount);
             pastFounders = archives;
+            if recordStudy, islandFronts = archives; end
             history = zeros(baselineRounds, 6 + useArchive);
             variation = {proC, disC, proM, disM};
             founders = Problem.Initialization(founderCount);
@@ -120,6 +121,9 @@ classdef IEMOEO < ALGORITHM
                     end
                     front = find(NDSort(pool.objs, 1) == 1);
                     founders(island) = pool(front(randi(numel(front))));
+                    if recordStudy
+                        islandFronts{island} = [islandFronts{island}, pool(front)]; %#ok<AGROW>
+                    end
                 end
                 expansionCount = sum(parentSizes) - reused - sum(archiveSizes);
                 history(roundNumber, 1:6) = [roundNumber, Problem.FE, radius, expansionCount, sum(offspringSizes), reused];
@@ -131,10 +135,14 @@ classdef IEMOEO < ALGORITHM
                 names{end+1} = 'reused_archive';
             end
             Algorithm.roundHistory = array2table(history(1:roundNumber, :), 'VariableNames', names);
-            [population, Algorithm.combination] = combineFounders(Problem, founders, candidateCount);
+            [population, Algorithm.combination] = combineFounders(Problem, founders, candidateCount, recordStudy);
             if useArchive
                 Algorithm.combination.founder_decisions = founders.decs;
                 Algorithm.combination.founder_objectives = founders.objs;
+            end
+            if recordStudy
+                Algorithm.combination.island_decisions = cellfun(@(points) points.decs, islandFronts, 'UniformOutput', false);
+                Algorithm.combination.island_objectives = cellfun(@(points) points.objs, islandFronts, 'UniformOutput', false);
             end
             Algorithm.NotTerminated(population);
         end
@@ -194,7 +202,7 @@ function children = breedIsland(problem, parents, count, variation)
     children = problem.Evaluation(offspring(1:count, :));
 end
 
-function [front, stats] = combineFounders(problem, founders, candidateCount)
+function [front, stats] = combineFounders(problem, founders, candidateCount, recordStudy)
     count = numel(founders);
     sources = zeros(candidateCount, problem.D);
     if count^problem.D == candidateCount
@@ -233,6 +241,10 @@ function [front, stats] = combineFounders(problem, founders, candidateCount)
     stats = struct('source_combinations', candidateCount, 'unique_candidates', size(decisions, 1), ...
         'combination_evaluations', nnz(~known), 'reused_representatives', nnz(known), 'passes', 1, ...
         'fe', problem.FE, 'remaining_evaluations', problem.maxFE - problem.FE);
+    if recordStudy
+        stats.candidate_decisions = population.decs;
+        stats.candidate_objectives = population.objs;
+    end
 end
 
 function checkBoxConstraints(population)
